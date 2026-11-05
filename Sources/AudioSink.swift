@@ -12,7 +12,8 @@ final class AudioSink: NSObject, @unchecked Sendable {
     private let microphone: TrackWriter
     private let systemNormalizer = AudioNormalizer(channels: 2)
     private let microphoneNormalizer = AudioNormalizer(channels: 1)
-    private var inputFailed = false
+    private var inputFailure: Error?
+    private var journal: RecordingJournal?
 
     // 마지막으로 읽어 간 뒤의 최대 소리 크기(0~1)
     private let levelLock = NSLock()
@@ -28,10 +29,12 @@ final class AudioSink: NSObject, @unchecked Sendable {
     /// 두 캡처 모두 queue에서 호출한다. 파일 쓰기와 변환기의 동시 접근을 막는다.
     func append(_ sampleBuffer: CMSampleBuffer, microphone isMicrophone: Bool) {
         guard sampleBuffer.isValid, sampleBuffer.numSamples > 0 else { return }
-        guard !inputFailed else { return }
+        guard inputFailure == nil else { return }
         do {
             let normalizer = isMicrophone ? microphoneNormalizer : systemNormalizer
             guard let sample = try normalizer.convert(sampleBuffer) else { return }
+            if journal == nil { journal = try RecordingJournal(folder: folder) }
+            try journal?.append(sample, microphone: isMicrophone)
             let writer = isMicrophone ? microphone : system
             writer.append(sample)
             let level = Self.level(of: sample)
@@ -40,9 +43,14 @@ final class AudioSink: NSObject, @unchecked Sendable {
                 else { systemPeak = max(systemPeak, level) }
             }
         } catch {
-            inputFailed = true
+            inputFailure = error
             onStop?(error)
         }
+    }
+
+    /// 캡처 시작이 완료되기 전에 첫 버퍼 저장이 실패한 경우도 호출자에게 전달한다.
+    func checkInputFailure() throws {
+        try queue.sync { if let inputFailure { throw inputFailure } }
     }
 
     /// 화면 갱신 때마다 호출한다. 읽은 뒤 0으로 되돌린다.
@@ -83,11 +91,19 @@ final class AudioSink: NSObject, @unchecked Sendable {
         queue.sync {}  // 대기 중인 버퍼를 먼저 비운다.
         var tracks: [Track] = []
         var errors: [String] = []
+        if let inputFailure { errors.append("오디오 입력 저장 실패: \(inputFailure.localizedDescription)") }
+        do { try journal?.finish() }
+        catch { errors.append("복구 원본 저장 실패: \(error.localizedDescription)") }
         for (name, writer) in [("시스템", system), ("마이크", microphone)] {
             if let track = await writer.finish() { tracks.append(track) }
             if let error = writer.error { errors.append("\(name) 저장 실패: \(error)") }
         }
         return (tracks, errors)
+    }
+
+    /// 합본과 트랙 저장까지 성공한 뒤에만 복구 원본을 제거한다.
+    func completeRecovery(tracks: [Track]) throws {
+        try journal?.complete(tracks: tracks, folder: folder)
     }
 }
 

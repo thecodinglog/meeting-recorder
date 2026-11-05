@@ -100,6 +100,24 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         }
         if !LaunchMode.isCheck || LaunchMode.isLifecycleCheck { watcher.attach(self) }
         LifecycleCheck.runIfRequested(self)
+        if !LaunchMode.isCheck {
+            isSaving = true
+            Task {
+                let recovered = await RecordingRecovery.recover(in: storage.folders)
+                if !recovered.folders.isEmpty {
+                    lastRecording = recovered.folders.last?.appendingPathComponent("전체.m4a")
+                    await library.refresh(select: recovered.folders.last)
+                }
+                var notices: [String] = []
+                if !recovered.folders.isEmpty { notices.append("중단된 녹음 \(recovered.folders.count)개를 복구했습니다.") }
+                if !recovered.errors.isEmpty {
+                    notices.append("일부 녹음을 복구하지 못했습니다. 원본을 보관하고 다음 실행에서 다시 시도합니다.\n" + recovered.errors.joined(separator: "\n"))
+                }
+                if !notices.isEmpty { message = notices.joined(separator: "\n") }
+                isSaving = false
+                if quitAfterSave, !isTranscribing { NSApp.terminate(nil) }
+            }
+        }
     }
 
     /// 녹음 폴더면 나/상대방으로, 음성·영상 파일이면 화자1·2…로 회의록을 만든다.
@@ -264,8 +282,10 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             let capture = AudioCapture(sink: sink)
             do {
                 try await capture.start(withMicrophone: withMic)
+                try sink.checkInputFailure()
             } catch {
                 // 일부 입력만 열린 실패에서도 파일과 장치를 모두 닫는다.
+                await capture.stop()
                 _ = await sink.finish()
                 throw error
             }
@@ -310,6 +330,11 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
                 notes.append("합치기에 실패해 트랙별 파일만 저장했습니다: \(error.localizedDescription)")
             }
         }
+        Transcriber.saveOffsets(tracks, in: sink.folder)
+        if !tracks.isEmpty, notes.isEmpty {
+            do { try sink.completeRecovery(tracks: tracks) }
+            catch { notes.append("복구 원본을 보관했습니다: \(error.localizedDescription)") }
+        }
         if !notes.isEmpty {
             message = notes.joined(separator: "\n")
             audioLog.error("녹음 저장 결과: \(self.message ?? "", privacy: .public)")
@@ -318,7 +343,6 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         isSaving = false
 
         if !tracks.isEmpty {
-            Transcriber.saveOffsets(tracks, in: sink.folder)
             if !LaunchMode.isCheck { await library.refresh(select: sink.folder) }
             // 자체 테스트는 회의록까지 확인하도록 항상 작성한다.
             if !LaunchMode.isLifecycleCheck, autoTranscribe || LaunchMode.isSelfTest { transcribe(sink.folder) }

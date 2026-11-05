@@ -1,0 +1,191 @@
+import AVFoundation
+import Testing
+@testable import MeetingRecorder
+
+private struct RecoveryFixture {
+    let root: URL
+    let folder: URL
+    init() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-test-" + UUID().uuidString)
+        folder = root.appendingPathComponent("회의")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    func clean() { try? FileManager.default.removeItem(at: root) }
+    var journal: URL { folder.appendingPathComponent(RecordingJournal.directoryName) }
+    func sample(channels: AVAudioChannelCount = 2, time: Double = 100, seconds: Double = 0.1) throws -> CMSampleBuffer {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: channels)!
+        let frames = AVAudioFrameCount(seconds * 48_000)
+        let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+        pcm.frameLength = frames
+        for channel in 0..<Int(channels) {
+            for frame in 0..<Int(frames) {
+                pcm.floatChannelData![channel][frame] = (channel == 0 ? 0.3 : -0.2)
+            }
+        }
+        return try AudioSamples.copy(pcm.audioBufferList, format: format, frames: Int(frames),
+                                     time: CMTime(seconds: time, preferredTimescale: 1_000_000))
+    }
+    func writeBoth() throws {
+        let writer = try RecordingJournal(folder: folder)
+        for i in 0..<10 {
+            try writer.append(sample(time: 100 + Double(i) * 0.1), microphone: false)
+            try writer.append(sample(channels: 1, time: 100.25 + Double(i) * 0.1), microphone: true)
+        }
+        // finish/complete를 호출하지 않고 소유자를 놓는다. M4A는 아직 존재하지 않는다.
+    }
+}
+
+struct RecordingRecoveryTests {
+    @Test func initialJournalFailureIsReportedBeforeRecordingStarts() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        // 폴더를 만들 수 없는 저장 위치를 재현한다.
+        try Data([1]).write(to: fixture.journal)
+        let sink = AudioSink(folder: fixture.folder)
+        let sample = try fixture.sample()
+        sink.queue.sync { sink.append(sample, microphone: false) }
+        #expect(throws: (any Error).self) { try sink.checkInputFailure() }
+        let result = await sink.finish()
+        #expect(!result.errors.isEmpty)
+        #expect(result.tracks.isEmpty)
+    }
+
+    @Test func unfinishedTracksRecoverWithOffsetsAndPlayableMix() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        try fixture.writeBoth()
+        let result = await RecordingRecovery.recover(in: [fixture.root])
+        #expect(result.errors.isEmpty)
+        #expect(result.folders.map { $0.resolvingSymlinksInPath().path } == [fixture.folder.resolvingSymlinksInPath().path])
+        #expect(!FileManager.default.fileExists(atPath: fixture.journal.path))
+        for name in ["시스템", "마이크", "전체"] {
+            let file = try AVAudioFile(forReading: fixture.folder.appendingPathComponent(name + ".m4a"))
+            #expect(file.length >= 47_000)
+            let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_800)!
+            try file.read(into: pcm)
+            #expect((0..<Int(pcm.frameLength)).map { abs(pcm.floatChannelData![0][$0]) }.max()! > 0.1)
+        }
+        let offsets = try JSONDecoder().decode([String: Double].self,
+            from: Data(contentsOf: fixture.folder.appendingPathComponent(".tracks.json")))
+        #expect(abs(offsets["마이크.m4a"]! - 0.25) < 0.001)
+        #expect(offsets["시스템.m4a"] == 0)
+        let duration = try await RecordingStore.duration(fixture.folder.appendingPathComponent("전체.m4a"))
+        #expect(duration >= 1.24 && duration < 1.4)
+        let again = await RecordingRecovery.recover(in: [fixture.root])
+        #expect(again.folders.isEmpty)
+        #expect(again.errors.isEmpty)
+    }
+
+    @Test func activeRecordingIsSkipped() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        let writer = try RecordingJournal(folder: fixture.folder)
+        try writer.append(fixture.sample(), microphone: false)
+        let result = await RecordingRecovery.recover(in: [fixture.root])
+        #expect(result.folders.isEmpty)
+        #expect(result.errors.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: fixture.journal.path))
+        withExtendedLifetime(writer) {}
+    }
+
+    @Test func partialLastHeaderOrPayloadKeepsAllEarlierFrames() throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        do {
+            let writer = try RecordingJournal(folder: fixture.folder)
+            try writer.append(fixture.sample(), microphone: false)
+            try writer.append(fixture.sample(time: 100.1), microphone: false)
+        }
+        let source = fixture.journal.appendingPathComponent("시스템.pcm")
+        let data = try Data(contentsOf: source)
+        let recordSize = data.count / 2
+        for tail in [0, 1, 19, 20, recordSize - 1] {
+            try data.prefix(recordSize + tail).write(to: source)
+            let output = fixture.root.appendingPathComponent("truncated-\(tail).caf")
+            let start = try RecordingRecovery.decode(source: source, to: output, channels: 2)
+            #expect(start?.seconds == 100)
+            let file = try AVAudioFile(forReading: output)
+            #expect(file.length == 4_800)
+            let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_800)!
+            try file.read(into: pcm)
+            #expect(abs(pcm.floatChannelData![0][0] - 0.3) < 0.001)
+            #expect(abs(pcm.floatChannelData![1][0] + 0.2) < 0.001)
+        }
+    }
+
+    @Test func interruptedExportIsRetriedWithoutDuplicatingAudio() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        try fixture.writeBoth()
+        let stage = fixture.journal.appendingPathComponent("export")
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: stage.appendingPathComponent("시스템.caf"))
+        try Data([0]).write(to: fixture.folder.appendingPathComponent("전체.m4a"))
+        #expect(try await RecordingRecovery.recover(folder: fixture.folder))
+        let duration = try await RecordingStore.duration(fixture.folder.appendingPathComponent("시스템.m4a"))
+        #expect(duration >= 0.99 && duration < 1.1)
+    }
+
+    @Test func corruptInputIsRetainedForRetry() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        try fixture.writeBoth()
+        let source = fixture.journal.appendingPathComponent("시스템.pcm")
+        var data = try Data(contentsOf: source)
+        data[0] = 0
+        try data.write(to: source)
+        let result = await RecordingRecovery.recover(in: [fixture.root])
+        #expect(result.folders.isEmpty)
+        #expect(result.errors.count == 1)
+        #expect(try Data(contentsOf: source) == data)
+    }
+
+    @Test func timestampGapsBecomeSilence() throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        do {
+            let writer = try RecordingJournal(folder: fixture.folder)
+            try writer.append(fixture.sample(), microphone: false)
+            try writer.append(fixture.sample(time: 100.2), microphone: false)
+        }
+        let output = fixture.root.appendingPathComponent("gap.caf")
+        _ = try RecordingRecovery.decode(source: fixture.journal.appendingPathComponent("시스템.pcm"),
+                                         to: output, channels: 2)
+        let file = try AVAudioFile(forReading: output)
+        #expect(file.length == 14_400)
+        file.framePosition = 4_800
+        let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_800)!
+        try file.read(into: pcm)
+        #expect((0..<4_800).allSatisfy { pcm.floatChannelData![0][$0] == 0 })
+    }
+
+    @Test func normalSaveRemovesJournalOnlyAfterMixedFileExists() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        let sink = AudioSink(folder: fixture.folder)
+        let sample = try fixture.sample(seconds: 0.5)
+        sink.queue.sync { sink.append(sample, microphone: false) }
+        let result = await sink.finish()
+        #expect(result.errors.isEmpty)
+        #expect(result.tracks.count == 1)
+        #expect(throws: (any Error).self) { try sink.completeRecovery(tracks: result.tracks) }
+        #expect(FileManager.default.fileExists(atPath: fixture.journal.path))
+        try await Mixer.mix(result.tracks, to: fixture.folder.appendingPathComponent("전체.m4a"))
+        try sink.completeRecovery(tracks: result.tracks)
+        #expect(!FileManager.default.fileExists(atPath: fixture.journal.path))
+    }
+
+    @Test func interruptedCleanupDoesNotRebuildCompletedRecording() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        try fixture.writeBoth()
+        let completed = fixture.folder.appendingPathComponent(RecordingJournal.directoryName + "-complete")
+        try FileManager.default.moveItem(at: fixture.journal, to: completed)
+        let output = fixture.folder.appendingPathComponent("전체.m4a")
+        let sentinel = Data("already committed".utf8)
+        try sentinel.write(to: output)
+        #expect(try await !RecordingRecovery.recover(folder: fixture.folder))
+        #expect(try Data(contentsOf: output) == sentinel)
+        #expect(!FileManager.default.fileExists(atPath: completed.path))
+    }
+}
