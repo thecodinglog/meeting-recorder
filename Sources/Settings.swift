@@ -55,16 +55,16 @@ struct SettingsView: View {
                 Text("새 녹음과 백업은 선택한 위치에 저장합니다. 기존 녹음은 이동하지 않고 목록에서 계속 보여줍니다. 백업은 각 녹음의 저장 위치 아래 ‘백업’ 폴더에 30일 동안 보관됩니다.")
                     .font(.caption).foregroundStyle(.secondary)
                 if let message = recorder.storageMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
-                if !recorder.canChangeStorage { Text("녹음·저장·편집·회의록 작성이 끝나면 변경할 수 있습니다.").font(.caption).foregroundStyle(.secondary) }
+                if !recorder.canChangeStorage { Text("녹음·저장·편집·음성 전사가 끝나면 변경할 수 있습니다.").font(.caption).foregroundStyle(.secondary) }
             }
             Section("녹음") {
                 SettingsToggle("내 마이크 함께 녹음", systemImage: "mic.fill",
                                detail: "내 목소리도 함께 저장합니다. 기본 켜짐.",
                                isOn: $recorder.includeMicrophone)
                     .disabled(recorder.isRecording || recorder.isSaving || recorder.isStarting)
-                SettingsToggle("녹음 후 회의록 자동 작성", systemImage: "text.badge.checkmark",
+                SettingsToggle("녹음 후 자동 전사", systemImage: "text.badge.checkmark",
                                detail: Transcriber.isAvailable
-                                   ? "녹음이 끝나면 회의록을 만듭니다. 기본 꺼짐."
+                                   ? "녹음이 끝나면 전사를 만듭니다. 기본 꺼짐."
                                    : "whisper-cli와 전사 모델을 설치하면 사용할 수 있습니다.",
                                isOn: $recorder.autoTranscribe)
                     .disabled(!Transcriber.isAvailable)

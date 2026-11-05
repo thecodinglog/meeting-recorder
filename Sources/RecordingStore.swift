@@ -216,8 +216,10 @@ actor RecordingStore {
                 }
             }
             try JSONEncoder().encode(updated).write(to: stage.appendingPathComponent(".tracks.json"), options: .atomic)
-            let transcript = stage.appendingPathComponent(Transcriber.transcriptName)
-            if fm.fileExists(atPath: transcript.path) { try fm.removeItem(at: transcript) }
+            for name in MeetingDocuments.derivedNames {
+                let derived = stage.appendingPathComponent(name)
+                if fm.fileExists(atPath: derived.path) { try fm.removeItem(at: derived) }
+            }
         }
         try writeInfo(for: recording, title: recording.title, audioFile: mainName, in: stage,
                       offset: includingTracks ? 0 : recording.mainOffset + start,

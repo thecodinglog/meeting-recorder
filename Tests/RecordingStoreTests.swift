@@ -36,7 +36,7 @@ struct RecordingStoreTests {
         let f = try RecordingFixture(); defer { f.remove() }
         let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
         await library.refresh()
-        let transcript = f.folder.appendingPathComponent(Transcriber.transcriptName).resolvingSymlinksInPath().standardizedFileURL
+        let transcript = f.folder.appendingPathComponent(MeetingDocuments.legacyTranscriptName).resolvingSymlinksInPath().standardizedFileURL
         #expect(library.transcripts.map(\.url) == [transcript])
         library.seek(to: 1.5)
         let selected = library.selected
@@ -179,6 +179,8 @@ struct RecordingStoreTests {
 
     @Test func trimTogetherRespectsOffsetsAndPreservesCompleteOriginalInZIP() async throws {
         let f = try RecordingFixture(); defer { f.remove() }
+        let extraDocuments = MeetingDocuments.derivedNames.filter { $0 != MeetingDocuments.legacyTranscriptName }
+        for name in extraDocuments { try Data("derived document".utf8).write(to: f.folder.appendingPathComponent(name)) }
         let before = try Data(contentsOf: f.folder.appendingPathComponent("전체.m4a"))
         let item = try await f.store.trim(f.item(), start: 1, end: 3, includingTracks: true)
         #expect(abs(try await RecordingStore.duration(item.audio) - 2) < 0.07)
@@ -201,6 +203,10 @@ struct RecordingStoreTests {
         let restored = restore.appendingPathComponent(f.folder.lastPathComponent)
         #expect(try Data(contentsOf: restored.appendingPathComponent("전체.m4a")) == before)
         #expect(try String(contentsOf: restored.appendingPathComponent("회의록.txt"), encoding: .utf8) == "원본 회의록")
+        for name in extraDocuments {
+            #expect(!FileManager.default.fileExists(atPath: f.folder.appendingPathComponent(name).path))
+            #expect(try Data(contentsOf: restored.appendingPathComponent(name)) == Data("derived document".utf8))
+        }
     }
 
     @Test func repeatedMainOnlyEditsKeepTracksUntilLaterJointTrim() async throws {

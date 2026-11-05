@@ -13,7 +13,7 @@ struct MeetingRecorderApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra {
+        MenuBarExtra(isInserted: .constant(!CommandLine.arguments.contains("--transcribe"))) {
             PanelView(recorder: recorder, watcher: recorder.watcher)
                 .environment(\.dismissMenuBarPanel, menuBarPanel.dismiss)
                 .background(MenuBarPanelSizer(controller: menuBarPanel))
@@ -318,15 +318,15 @@ struct PanelView: View {
             if !recorder.isRecording {
                 RecordingPlayerCard(library: recorder.library,
                                     unavailable: recorder.isStarting || recorder.isSaving,
-                                    editingUnavailable: recorder.isTranscribing,
+                                    editingUnavailable: recorder.isTranscribing || recorder.notes.isGenerating,
                                     compact: true)
             }
 
             if recorder.isTranscribing {
                 NoteCard(tint: Theme.blue, progress: true,
                          text: recorder.transcribingCount > 1
-                             ? "회의록 작성 중… \(recorder.transcribingCount - 1)개가 차례를 기다립니다."
-                             : "회의록 작성 중… 녹음 길이의 1/5 정도 걸립니다.")
+                             ? "음성 전사 중… \(recorder.transcribingCount - 1)개가 차례를 기다립니다."
+                             : "음성 전사 중… 녹음 길이의 1/5 정도 걸립니다.")
                     .reveal(revealed, index: 4)
             }
 
@@ -374,24 +374,24 @@ struct PanelView: View {
 
     private var menu: some View {
         VStack(alignment: .leading, spacing: 1) {
-            // 녹음·회의록 작성 중에도 메뉴 위치를 유지하고 사용할 수 없는 항목만 비활성화한다.
+            // 녹음·음성 전사 중에도 메뉴 위치를 유지하고 사용할 수 없는 항목만 비활성화한다.
             if Transcriber.isAvailable {
-                let busy = recorder.isTranscribing || recorder.isRecording || recorder.isStarting || recorder.isEditing
+                let busy = recorder.notes.isGenerating || recorder.isTranscribing || recorder.isRecording || recorder.isStarting || recorder.isEditing
                 if let folder = recorder.lastFolderWithoutTranscript {
-                    PanelButton(title: "최근 녹음으로 회의록 만들기", systemImage: "text.badge.plus", tint: Theme.blue) {
+                    PanelButton(title: "최근 녹음으로 전사하기", systemImage: "text.badge.plus", tint: Theme.blue) {
                         recorder.transcribe(folder)
                     }
                     .disabled(busy)
                 }
-                PanelButton(title: "파일·폴더 골라서 회의록 만들기…", systemImage: "doc.badge.plus") {
+                PanelButton(title: "파일·폴더 골라서 전사하기…", systemImage: "doc.badge.plus") {
                     dismissMenuBarPanel()
                     recorder.chooseAndTranscribe()
                 }
                 .disabled(busy)
-                .help(busy ? "녹음과 회의록 작성이 끝나면 쓸 수 있어요" : "")
+                .help(busy ? "녹음과 음성 전사가 끝나면 쓸 수 있어요" : "")
             }
             if recorder.lastTranscript != nil {
-                PanelButton(title: "최근 회의록 열기", systemImage: "doc.plaintext") {
+                PanelButton(title: "최근 전사 열기", systemImage: "doc.plaintext") {
                     dismissMenuBarPanel()
                     recorder.openLastTranscript()
                 }
@@ -432,7 +432,7 @@ struct PanelView: View {
         if recorder.isStarting { return "녹음을 준비하고 있어요" }
         if recorder.isRecording { return "회의를 담고 있어요" }
         if recorder.isSaving { return "녹음을 저장하고 있어요" }
-        if recorder.isTranscribing { return "회의록을 쓰고 있어요" }
+        if recorder.isTranscribing { return "음성을 전사하고 있어요" }
         if let app = watcher.activeApp { return "\(app) 회의 중이에요" }
         if detect, !MeetingWatcher.enabledAppNames.isEmpty { return "회의가 시작되면 알려 드릴게요" }
         return "녹음 시작을 누르면 바로 시작해요"

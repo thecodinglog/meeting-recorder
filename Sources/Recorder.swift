@@ -19,9 +19,9 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     @Published private(set) var micLevel: Float = 0
     @Published private(set) var transcribingCount = 0
     @Published private(set) var lastTranscript: URL?
-    @Published private(set) var transcriptRevision = UUID()
     @Published private(set) var transcribingSource: URL?
     @Published private(set) var transcriptionError: String?
+    @Published private(set) var transcriptionDiagnostics: URL?
     @Published var includeMicrophone = UserDefaults.standard.object(forKey: "includeMicrophone") as? Bool ?? true {
         didSet { UserDefaults.standard.set(includeMicrophone, forKey: "includeMicrophone") }
     }
@@ -51,6 +51,8 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     let watcher = MeetingWatcher()
+    let notes = MeetingNotesModel()
+    private var notesUpdates: AnyCancellable?
     let library: RecordingLibrary
     let storage: RecordingStorage
     @Published private(set) var storageMessage: String?
@@ -75,6 +77,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         storage = RecordingStorage(overrideFolder: baseFolder ?? LifecycleCheck.outputFolder?.appendingPathComponent("recordings", isDirectory: true))
         library = RecordingLibrary(baseFolder: storage.folder, folders: storage.folders, automaticMaintenance: !LaunchMode.isCheck)
         libraryUpdates = library.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        notesUpdates = notes.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
         storageUpdates = storage.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
         library.onChange = { [weak self] original, updated in
             guard let self else { return }
@@ -123,10 +126,11 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     /// 녹음 폴더면 나/상대방으로, 음성·영상 파일이면 화자1·2…로 회의록을 만든다.
     /// 여러 개를 요청하면 앞 작업이 끝난 뒤 차례로 진행한다.
     func transcribe(_ url: URL) {
-        guard !library.isBusy else { message = "편집 저장이 끝난 뒤 회의록을 작성하세요."; return }
+        guard !library.isBusy, !notes.isGenerating else { message = "편집·회의록 작성이 끝난 뒤 전사하세요."; return }
         let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         transcribingCount += 1
         transcriptionError = nil
+        transcriptionDiagnostics = nil
         message = nil
         let previous = transcribeChain
         transcribeChain = Task {
@@ -137,11 +141,12 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
                     ? try await Transcriber.transcribe(folder: url)
                     : try await Transcriber.transcribe(file: url)
                 library.refreshTranscripts(completed: lastTranscript)
-                transcriptRevision = UUID()
+                notes.load(library.selected)
             } catch {
-                transcriptionError = "회의록 작성 실패: \(error.localizedDescription)"
-                message = "회의록 작성 실패: \(error.localizedDescription)"
-                audioLog.error("회의록 작성 실패: \(error.localizedDescription, privacy: .public)")
+                transcriptionDiagnostics = (error as? TranscriptionDiagnostics.Failure)?.diagnostics
+                transcriptionError = "전사 실패: \(error.localizedDescription)"
+                message = "전사 실패: \(error.localizedDescription)"
+                audioLog.error("전사 실패: \(error.localizedDescription, privacy: .public)")
             }
             transcribingSource = nil
             transcribingCount -= 1
@@ -156,8 +161,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     /// 최근 녹음 폴더. 아직 회의록이 없을 때만 돌려준다.
     var lastFolderWithoutTranscript: URL? {
         guard let folder = lastRecording?.deletingLastPathComponent() else { return nil }
-        let transcript = folder.appendingPathComponent(Transcriber.transcriptName)
-        return FileManager.default.fileExists(atPath: transcript.path) ? nil : folder
+        return MeetingDocuments.transcriptURL(in: folder) == nil ? folder : nil
     }
 
     /// 녹음 폴더나 음성·영상 파일을 골라 회의록을 만든다. 이미 있으면 새로 만든다.
@@ -168,8 +172,8 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = Transcriber.fileExtensions.compactMap { UTType(filenameExtension: $0) }
         panel.directoryURL = baseFolder
-        panel.message = "회의록을 만들 녹음 폴더나 음성·영상 파일을 고르세요. 여러 개를 고를 수 있습니다."
-        panel.prompt = "회의록 만들기"
+        panel.message = "전사할 녹음 폴더나 음성·영상 파일을 고르세요. 여러 개를 고를 수 있습니다."
+        panel.prompt = "전사 시작"
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK else { return }
         for url in panel.urls { transcribe(url) }
@@ -205,12 +209,20 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     func quit() {
+        if notes.isGenerating {
+            notes.cancel()
+            Task {
+                while notes.isGenerating { try? await Task.sleep(for: .milliseconds(100)) }
+                quit()
+            }
+            return
+        }
         if isStarting || isRecording {
             quitAfterSave = true
             stop()
         } else if isSaving || isTranscribing || library.isBusy {
             quitAfterSave = true
-            message = "저장·편집과 회의록 작성이 끝나면 종료합니다."
+            message = "저장·편집과 전사가 끝나면 종료합니다."
             if library.isBusy {
                 Task {
                     while library.isBusy { try? await Task.sleep(for: .milliseconds(200)) }
@@ -227,7 +239,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         catch { message = error.localizedDescription }
     }
 
-    var canChangeStorage: Bool { !isStarting && !isRecording && !isSaving && !isTranscribing && !library.isBusy }
+    var canChangeStorage: Bool { !isStarting && !isRecording && !isSaving && !isTranscribing && !library.isBusy && !notes.isGenerating }
 
     func chooseStorageFolder() async {
         guard canChangeStorage else { return }
@@ -245,7 +257,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     func changeStorage(to folder: URL) async {
-        guard canChangeStorage else { storageMessage = "녹음·저장·편집·회의록 작성이 끝난 뒤 위치를 변경하세요."; return }
+        guard canChangeStorage else { storageMessage = "녹음·저장·편집·전사·회의록 작성이 끝난 뒤 위치를 변경하세요."; return }
         do {
             try storage.use(folder)
             await library.changeStorage(to: storage.folder, folders: storage.folders)

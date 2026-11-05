@@ -8,6 +8,7 @@ final class RecordingLibrary: ObservableObject {
     @Published private(set) var items: [SavedRecording] = []
     @Published private(set) var selected: SavedRecording?
     @Published private(set) var transcripts: [SavedTranscript] = []
+    @Published private(set) var minutesFolders: Set<URL> = []
     private var completedTranscripts: [URL] = []
     @Published private(set) var duration: Double = 0
     @Published private(set) var position: Double = 0
@@ -85,13 +86,14 @@ final class RecordingLibrary: ObservableObject {
     func refreshTranscripts(completed: URL? = nil) {
         if let completed { completedTranscripts.append(completed) }
         var seen = Set<URL>()
-        let candidates = items.map { $0.folder.appendingPathComponent(Transcriber.transcriptName) } + completedTranscripts
+        minutesFolders = Set(items.filter { FileManager.default.fileExists(atPath: $0.folder.appendingPathComponent(MeetingDocuments.minutesName).path) }.map(\.folder))
+        let candidates = items.compactMap { MeetingDocuments.transcriptURL(in: $0.folder) } + completedTranscripts
         transcripts = candidates.compactMap { candidate -> SavedTranscript? in
             let url = candidate.resolvingSymlinksInPath().standardizedFileURL
             guard seen.insert(url).inserted,
                   let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
                   values.isRegularFile == true else { return nil }
-            let title = url.lastPathComponent == Transcriber.transcriptName
+            let title = [Transcriber.transcriptName, MeetingDocuments.legacyTranscriptName].contains(url.lastPathComponent)
                 ? (items.first { $0.folder == url.deletingLastPathComponent() }?.title ?? url.deletingLastPathComponent().lastPathComponent)
                 : url.deletingPathExtension().lastPathComponent
             return SavedTranscript(url: url, title: title, modifiedAt: values.contentModificationDate ?? .distantPast)
@@ -231,6 +233,17 @@ final class RecordingLibrary: ObservableObject {
         let start = fromCurrent && position >= trimStart && position < trimEnd - 0.05 ? position : trimStart
         seek(to: start)
         previewEnd = trimEnd
+        player.play()
+        isPlaying = true
+    }
+
+    func playSample(at seconds: Double) {
+        guard !isBusy, let player, let selected else { return }
+        pause()
+        let position = max(0, seconds - selected.mainOffset)
+        guard position < duration else { message = "이 발화는 현재 편집된 재생 범위 밖에 있습니다."; return }
+        seek(to: position)
+        previewEnd = min(duration, position + 8)
         player.play()
         isPlaying = true
     }
