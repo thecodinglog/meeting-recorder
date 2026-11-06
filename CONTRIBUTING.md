@@ -14,6 +14,8 @@ python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("diarize/diarize.py").re
 git diff --check
 ```
 
+화자 구분 변경 시 Python 환경에 `diarize/requirements.txt`를 설치한 뒤 `python -m unittest discover -s diarize -p 'test_*.py'`도 실행합니다. 합성 특징으로 짧은 발화·잡음의 과분리와 미확인 처리를 검증하며, 실제 화자 정확도는 별도 음성 검증이 필요합니다.
+
 `swift test`는 합성 오디오를 만들며 실제 마이크나 통화 소리를 녹음하지 않습니다. `--selftest`와 `--lifecycle-check`는 실제 장치를 사용하는 앱 실행 옵션이므로 CI에 넣지 않습니다. 녹음 경로를 변경했다면 동의를 받은 환경에서 시스템 소리·마이크·저장·재생을 별도로 확인해 주세요.
 
 ## 코드 구성

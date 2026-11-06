@@ -19,7 +19,8 @@ struct TranscriptDocument: Codable {
 
     var speakerIDs: [String] {
         var seen = Set<String>()
-        return segments.map(\.speaker).filter { seen.insert($0).inserted }
+        // 미확인은 여러 사람일 수 있는 묶음이므로 한 사람의 이름을 지정하지 않는다.
+        return segments.map(\.speaker).filter { !$0.hasSuffix("(미확인)") && seen.insert($0).inserted }
     }
 
     func text(profiles: [SpeakerProfile] = []) -> String {

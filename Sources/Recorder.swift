@@ -125,7 +125,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
     /// 녹음 폴더면 나/상대방으로, 음성·영상 파일이면 화자1·2…로 회의록을 만든다.
     /// 여러 개를 요청하면 앞 작업이 끝난 뒤 차례로 진행한다.
-    func transcribe(_ url: URL) {
+    func transcribe(_ url: URL, maxRemoteSpeakers: Int? = nil) {
         guard !library.isBusy, !notes.isGenerating else { message = "편집·회의록 작성이 끝난 뒤 전사하세요."; return }
         let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         transcribingCount += 1
@@ -138,7 +138,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             transcribingSource = url
             do {
                 lastTranscript = isFolder
-                    ? try await Transcriber.transcribe(folder: url)
+                    ? try await Transcriber.transcribe(folder: url, maxRemoteSpeakers: maxRemoteSpeakers)
                     : try await Transcriber.transcribe(file: url)
                 library.refreshTranscripts(completed: lastTranscript)
                 notes.load(library.selected)

@@ -30,6 +30,7 @@ struct MeetingWorkflowView: View {
     let recording: SavedRecording
     let unavailable: Bool
     @State private var enteringCustomModel = false
+    @State private var maxRemoteSpeakers = 0
     private var busy: Bool { unavailable || recorder.isTranscribing || library.isBusy || notes.isGenerating }
 
     var body: some View {
@@ -38,8 +39,18 @@ struct MeetingWorkflowView: View {
                 Label("1. 음성 전사", systemImage: "waveform").font(.headline)
                 Text("녹음을 글로 옮기고 목소리별로 나눕니다. 전사는 이 Mac에서 처리합니다.")
                     .font(.caption).foregroundStyle(.secondary)
+                if Transcriber.canSplitSpeakers {
+                    Picker("상대방 수 상한", selection: $maxRemoteSpeakers) {
+                        Text("자동 (최대 10명)").tag(0)
+                        ForEach(1...20, id: \.self) { Text("\($0)명").tag($0) }
+                    }.pickerStyle(.menu).disabled(busy)
+                    Text("내 마이크를 제외한 상대방 수입니다. 전체 4~5명이면 3~4명을 선택하세요. 불확실한 발화는 미확인으로 남깁니다.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
-                    Button(notes.document == nil ? "전사 시작" : "다시 전사") { recorder.transcribe(recording.folder) }
+                    Button(notes.document == nil ? "전사 시작" : "다시 전사") {
+                        recorder.transcribe(recording.folder, maxRemoteSpeakers: maxRemoteSpeakers == 0 ? nil : maxRemoteSpeakers)
+                    }
                         .disabled(busy || !Transcriber.isAvailable)
                     if let transcript = MeetingDocuments.transcriptURL(in: recording.folder) {
                         Button("전사 열기") { NSWorkspace.shared.open(transcript) }
@@ -139,5 +150,6 @@ struct MeetingWorkflowView: View {
             }
         }.padding(20).card()
             .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
+            .onChange(of: recording.folder) { _, _ in maxRemoteSpeakers = 0 }
     }
 }

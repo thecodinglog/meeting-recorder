@@ -75,7 +75,7 @@ enum Transcriber {
         }
     }
 
-    static func transcribe(folder: URL) async throws -> URL {
+    static func transcribe(folder: URL, maxRemoteSpeakers: Int? = nil) async throws -> URL {
         return try await TranscriptionDiagnostics.run(source: folder) { diagnostic in
             for path in [whisperPath, modelPath] where !FileManager.default.fileExists(atPath: path) {
                 throw Failure.missing(path)
@@ -95,7 +95,8 @@ enum Transcriber {
                 let offset = offsets[file] ?? 0
                 var found = try await runWhisper(wav, speaker: speaker, diagnostic: diagnostic)
                 if canSplitSpeakers, found.count > 1 {
-                    found = await splitSpeakers(found, wav: wav, work: work, name: speaker)
+                    found = await splitSpeakers(found, wav: wav, name: speaker, diagnostic: diagnostic,
+                                                maxSpeakers: speaker == "상대방" ? maxRemoteSpeakers : nil)
                 }
                 for var segment in found {
                     segment.start += offset
@@ -129,7 +130,7 @@ enum Transcriber {
             try await extractWav(file, wav)
             var segments = try await runWhisper(wav, speaker: "화자", diagnostic: diagnostic)
             if canSplitSpeakers, segments.count > 1 {
-                segments = await splitSpeakers(segments, wav: wav, work: work, name: "화자")
+                segments = await splitSpeakers(segments, wav: wav, name: "화자", diagnostic: diagnostic)
             }
 
             let lines = merge(segments)
@@ -139,7 +140,8 @@ enum Transcriber {
             let output = file.deletingLastPathComponent()
                 .appendingPathComponent("\(file.deletingPathExtension().lastPathComponent) 전사.txt")
             diagnostic.stage = "전사 저장"
-            try render(lines, title: file.lastPathComponent, legend: legend)
+            try render(lines, title: file.lastPathComponent,
+                       legend: ([legend] + diagnostic.warnings).joined(separator: "\n"))
                 .write(to: output, atomically: true, encoding: .utf8)
             audioLog.info("파일 회의록 작성 완료: 발화 \(lines.count, privacy: .public)개")
             return output
@@ -316,30 +318,50 @@ enum Transcriber {
     // MARK: - 화자 분리
 
     /// diarize.py로 조각을 목소리별로 묶어 "상대방1", "상대방2"…(파일은 "화자1"…)로 바꾼다.
-    /// 실패하면 기록만 남기고 "상대방" 그대로 둔다.
-    private static func splitSpeakers(_ segments: [Segment], wav: URL, work: URL, name: String) async -> [Segment] {
+    /// 불확실한 결과는 새 인물로 늘리지 않고 미확인으로 남긴다.
+    private static func splitSpeakers(_ segments: [Segment], wav: URL, name: String,
+                                      diagnostic: TranscriptionDiagnostics, maxSpeakers: Int? = nil) async -> [Segment] {
         do {
-            let input = work.appendingPathComponent("segments.json")
+            diagnostic.stage = "화자 구분 (\(name))"
+            let input = diagnostic.work.appendingPathComponent("\(name).segments.json")
             let spans = segments.map { ["start": $0.start, "end": $0.end] }
             try JSONSerialization.data(withJSONObject: spans).write(to: input)
 
+            var arguments = [diarizeScript, wav.path, input.path, speakerModelPath]
+            if let maxSpeakers { arguments += ["--max-speakers", String(max(1, maxSpeakers))] }
             let output = try await LocalCommand.run(executable: URL(fileURLWithPath: pythonPath),
-                arguments: [diarizeScript, wav.path, input.path, speakerModelPath],
+                arguments: arguments,
                 environment: ProcessInfo.processInfo.environment, timeout: 1800)
             guard output.status == 0 else { throw Failure.missing("diarize.py 종료 코드 \(output.status)") }
-            struct Result: Decodable { let labels: [Int]; let speakers: Int }
-            let result = try JSONDecoder().decode(Result.self, from: output.stdout)
-            guard result.labels.count == segments.count else { return segments }
+            let result = try JSONDecoder().decode(SpeakerResult.self, from: output.stdout)
+            let labeled = try applyingSpeakers(result, to: segments, name: name)
+            diagnostic.warnings += (result.warnings ?? []).map { "\(name): \($0)" }
             audioLog.info("\(name) \(result.speakers, privacy: .public)명으로 분리")
-            guard result.speakers > 1 else { return segments }
-            return zip(segments, result.labels).map { segment, label in
-                var segment = segment
-                segment.speaker = "\(name)\(label)"
-                return segment
-            }
+            return labeled
         } catch {
             audioLog.error("화자 분리 실패: \(error.localizedDescription, privacy: .public)")
+            diagnostic.warnings.append("\(name) 화자 구분에 실패해 화자를 나누지 않았습니다.")
             return segments
+        }
+    }
+
+    struct SpeakerResult: Decodable {
+        let labels: [Int]
+        let speakers: Int
+        var warnings: [String]? = nil
+    }
+
+    static func applyingSpeakers(_ result: SpeakerResult, to segments: [Segment], name: String) throws -> [Segment] {
+        guard result.labels.count == segments.count, result.speakers >= 0,
+              result.labels.allSatisfy({ $0 >= 0 && $0 <= result.speakers }),
+              Set(result.labels.filter { $0 > 0 }).count == result.speakers else {
+            throw Failure.missing("화자 구분 결과 형식 오류")
+        }
+        return zip(segments, result.labels).map { segment, label in
+            var segment = segment
+            segment.speaker = label == 0 ? "\(name)(미확인)"
+                : result.speakers == 1 ? name : "\(name)\(label)"
+            return segment
         }
     }
 
