@@ -31,35 +31,50 @@ struct MenuBarPanelSizer: NSViewRepresentable {
         view.controller = controller
         return view
     }
-    func updateNSView(_ view: SizingView, context: Context) { view.scheduleResize() }
+    func updateNSView(_ view: SizingView, context: Context) {}
 
     final class SizingView: NSView {
         var controller: MenuBarPanelController?
         private var resizePending = false
-        private var windowObserver: NSObjectProtocol?
+        private var windowObservers: [NSObjectProtocol] = []
+        private var lastRequestedSize: NSSize?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             controller?.window = window
-            if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
-            windowObserver = nil
+            for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+            windowObservers.removeAll()
+            lastRequestedSize = nil
             if let window {
-                windowObserver = NotificationCenter.default.addObserver(
-                    forName: NSWindow.didResizeNotification, object: window, queue: .main
-                ) { [weak self] _ in self?.scheduleResize() }
+                windowObservers = [NSWindow.didChangeOcclusionStateNotification, NSWindow.didBecomeKeyNotification].map { name in
+                    NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) {
+                        [weak self] note in self?.visibilityChanged(becameKey: note.name == NSWindow.didBecomeKeyNotification)
+                    }
+                }
             }
             scheduleResize()
         }
 
         override func setFrameSize(_ newSize: NSSize) {
+            let oldSize = bounds.size
             super.setFrameSize(newSize)
+            if bounds.size != oldSize { scheduleResize() }
+        }
+
+        private var visibleWindow: NSWindow? {
+            guard let window, window.isVisible else { return nil }
+            return window
+        }
+
+        private func visibilityChanged(becameKey: Bool) {
+            if becameKey || visibleWindow == nil { lastRequestedSize = nil }
             scheduleResize()
         }
 
-        func scheduleResize() {
-            guard !resizePending else { return }
+        private func scheduleResize() {
+            guard !resizePending, visibleWindow != nil else { return }
             resizePending = true
             // SwiftUI/AppKit이 배치 중일 때 창 크기를 다시 바꾸지 않는다.
             DispatchQueue.main.async { [weak self] in
@@ -69,20 +84,23 @@ struct MenuBarPanelSizer: NSViewRepresentable {
             }
         }
 
-        func resizeWindowToContent() {
-            guard let window, bounds.width > 0, bounds.height > 0 else { return }
+        private func resizeWindowToContent() {
+            guard let window = visibleWindow, bounds.width > 0, bounds.height > 0 else { return }
             let contentSize = NSSize(width: ceil(bounds.width), height: ceil(bounds.height))
             var target = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize))
-            // 작은 화면에서는 OS가 허용하는 높이까지만 요청한다. 재배치와 크기 조정의 반복을 막는다.
+            // 작은 화면에서는 화면에 들어가는 높이까지만 요청한다.
             if let screen = window.screen { target.size.height = min(target.height, screen.visibleFrame.height) }
             let current = window.frame
+            // SwiftUI가 창 크기를 다시 계산해도 같은 크기를 계속 요청하지 않는다.
+            guard lastRequestedSize != target.size else { return }
             guard abs(current.width - target.width) > 0.5 || abs(current.height - target.height) > 0.5 else { return }
+            lastRequestedSize = target.size
             target.origin = NSPoint(x: current.minX, y: current.maxY - target.height)
             window.setFrame(target, display: true, animate: false)
         }
 
         deinit {
-            if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
+            for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
         }
     }
 }
