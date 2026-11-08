@@ -13,6 +13,14 @@ final class RecordingLibrary: ObservableObject {
     @Published private(set) var duration: Double = 0
     @Published private(set) var position: Double = 0
     @Published private(set) var isPlaying = false
+    struct SpeakerSample: Equatable {
+        let speaker: String
+        let start: Double
+        let end: Double
+    }
+    @Published private(set) var speakerSample: SpeakerSample?
+    @Published private(set) var isPreparingSample = false
+    private var sampleRequest = UUID()
     @Published private(set) var isBusy = false
     @Published private(set) var isLoading = false
     @Published var message: String?
@@ -141,7 +149,7 @@ final class RecordingLibrary: ObservableObject {
             observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) {
                 [weak self, weak player] time in
                 Task { @MainActor in
-                    guard let self, self.player === player else { return }
+                    guard let self, self.player === player, !self.isPreparingSample else { return }
                     if !self.scrubbing { self.position = min(max(time.seconds.isFinite ? time.seconds : 0, 0), self.duration) }
                     if let end = self.previewEnd, time.seconds >= end {
                         self.pause()
@@ -150,8 +158,11 @@ final class RecordingLibrary: ObservableObject {
                 }
             }
             endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
-                                                                 object: player.currentItem, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.isPlaying = false; self?.previewEnd = nil }
+                                                                 object: player.currentItem, queue: .main) { [weak self, weak player] _ in
+                Task { @MainActor in
+                    guard let self, self.player === player, !self.isPreparingSample else { return }
+                    self.pause()
+                }
             }
             if waveformRequested { startWaveform(item, duration: length, generation: generation) }
         } catch {
@@ -187,17 +198,25 @@ final class RecordingLibrary: ObservableObject {
 
     func togglePlayback() {
         guard !isBusy, let player else { return }
-        if isPlaying { pause(); return }
+        if isPlaying || isPreparingSample { pause(); return }
         previewEnd = nil
         if position >= duration - 0.05 { seek(to: 0) }
         player.play()
         isPlaying = true
     }
 
-    func pause() { player?.pause(); isPlaying = false; previewEnd = nil }
+    func pause() {
+        sampleRequest = UUID()
+        player?.pause()
+        isPlaying = false
+        isPreparingSample = false
+        previewEnd = nil
+        speakerSample = nil
+    }
 
     func seek(to seconds: Double) {
         guard let player, duration > 0 else { return }
+        if speakerSample != nil { pause() }
         position = min(max(seconds, 0), duration)
         player.seek(to: CMTime(seconds: position, preferredTimescale: 48_000),
                     toleranceBefore: .zero, toleranceAfter: .zero)
@@ -210,7 +229,8 @@ final class RecordingLibrary: ObservableObject {
 
     func scrubbingChanged(_ editing: Bool) {
         if editing {
-            resumeAfterScrubbing = isPlaying
+            // 화자 미리듣기 중 직접 탐색하면 해당 샘플 재생을 끝낸다.
+            resumeAfterScrubbing = isPlaying && speakerSample == nil
             resumePreviewEnd = previewEnd
             pause()
             scrubbing = true
@@ -237,15 +257,33 @@ final class RecordingLibrary: ObservableObject {
         isPlaying = true
     }
 
-    func playSample(at seconds: Double) {
-        guard !isBusy, let player, let selected else { return }
+    func playSample(_ segment: Transcriber.Segment) {
+        guard !isBusy, !isLoading, let player, let selected else { return }
+        if speakerSample?.speaker == segment.speaker { pause(); return }
         pause()
-        let position = max(0, seconds - selected.mainOffset)
-        guard position < duration else { message = "이 발화는 현재 편집된 재생 범위 밖에 있습니다."; return }
-        seek(to: position)
-        previewEnd = min(duration, position + 8)
-        player.play()
-        isPlaying = true
+        let start = max(0, segment.start - selected.mainOffset)
+        let end = min(duration, segment.end - selected.mainOffset, start + 8)
+        guard start.isFinite, end.isFinite, end > start, start < duration else {
+            message = "이 발화는 현재 편집된 재생 범위 밖에 있습니다."; return
+        }
+        message = nil
+        position = start
+        speakerSample = SpeakerSample(speaker: segment.speaker, start: start, end: end)
+        isPreparingSample = true
+        let request = UUID()
+        sampleRequest = request
+        // 이전 seek 완료가 나중에 도착해 다른 화자를 재생하지 않도록 요청을 구분한다.
+        player.seek(to: CMTime(seconds: start, preferredTimescale: 48_000),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
+            Task { @MainActor in
+                guard let self, let player, self.player === player, self.sampleRequest == request else { return }
+                guard finished else { self.pause(); return }
+                self.isPreparingSample = false
+                self.previewEnd = end
+                player.play()
+                self.isPlaying = true
+            }
+        }
     }
 
     var validTrim: Bool {

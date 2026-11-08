@@ -31,6 +31,10 @@ struct MeetingWorkflowView: View {
     let unavailable: Bool
     @State private var enteringCustomModel = false
     @State private var maxRemoteSpeakers = 0
+    @State private var maxMicrophoneSpeakers = 0
+    @AppStorage("transcription.speakerEngine") private var speakerEngine = SpeakerEngine.ecapa.rawValue
+    @AppStorage("transcription.splitMicrophone") private var splitMicrophone = false
+    private var selectedEngine: SpeakerEngine { SpeakerEngine(rawValue: speakerEngine) ?? .ecapa }
     private var busy: Bool { unavailable || recorder.isTranscribing || library.isBusy || notes.isGenerating }
 
     var body: some View {
@@ -40,16 +44,38 @@ struct MeetingWorkflowView: View {
                 Text("녹음을 글로 옮기고 목소리별로 나눕니다. 전사는 이 Mac에서 처리합니다.")
                     .font(.caption).foregroundStyle(.secondary)
                 if Transcriber.canSplitSpeakers {
+                    Picker("화자 구분 방식", selection: $speakerEngine) {
+                        ForEach(SpeakerEngine.allCases) { engine in
+                            Text(engine.title).tag(engine.rawValue).disabled(!Transcriber.canUse(engine))
+                        }
+                    }.pickerStyle(.menu).disabled(busy)
+                    if !Transcriber.canUse(selectedEngine) {
+                        Text("선택한 화자 구분 도구가 설치되어 있지 않습니다. 설치된 방식을 선택하세요.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
                     Picker("상대방 수 상한", selection: $maxRemoteSpeakers) {
-                        Text("자동 (최대 10명)").tag(0)
+                        Text(selectedEngine == .community1 ? "자동" : "자동 (최대 10명)").tag(0)
                         ForEach(1...20, id: \.self) { Text("\($0)명").tag($0) }
                     }.pickerStyle(.menu).disabled(busy)
                     Text("내 마이크를 제외한 상대방 수입니다. 전체 4~5명이면 3~4명을 선택하세요. 불확실한 발화는 미확인으로 남깁니다.")
                         .font(.caption).foregroundStyle(.secondary)
+                    Toggle("마이크 화자 구분 (대면 회의)", isOn: $splitMicrophone).disabled(busy)
+                    if splitMicrophone {
+                        Picker("마이크 화자 수 상한", selection: $maxMicrophoneSpeakers) {
+                            Text(selectedEngine == .community1 ? "자동" : "자동 (최대 10명)").tag(0)
+                            ForEach(1...20, id: \.self) { Text("\($0)명").tag($0) }
+                        }.pickerStyle(.menu).disabled(busy)
+                    }
+                    Text(splitMicrophone
+                         ? "참석자를 ‘현장 화자1, 2…’로 구분합니다. 마이크 화자 수에는 본인도 포함하세요."
+                         : "마이크 화자 구분이 꺼져 있어 마이크 발화 전체를 ‘나’로 표시합니다. 대면 회의라면 켜세요.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("설정 변경은 ‘다시 전사’부터 적용됩니다.").font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
                     Button(notes.document == nil ? "전사 시작" : "다시 전사") {
-                        recorder.transcribe(recording.folder, maxRemoteSpeakers: maxRemoteSpeakers == 0 ? nil : maxRemoteSpeakers)
+                        recorder.transcribe(recording.folder, maxRemoteSpeakers: maxRemoteSpeakers == 0 ? nil : maxRemoteSpeakers,
+                                            maxMicrophoneSpeakers: maxMicrophoneSpeakers == 0 ? nil : maxMicrophoneSpeakers)
                     }
                         .disabled(busy || !Transcriber.isAvailable)
                     if let transcript = MeetingDocuments.transcriptURL(in: recording.folder) {
@@ -62,26 +88,47 @@ struct MeetingWorkflowView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Label("2. 회의록 작성", systemImage: "doc.text").font(.headline)
                 if let document = notes.document {
+                    Text("현재 결과 · \(document.speakerEngine ?? "이전 전사 · 사용 모델 미기록")")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if document.microphoneSeparation == false {
+                        Text("이 결과는 마이크 화자 구분을 끄고 작성했습니다. ‘나’ 한 명 표시는 자동 인원 추정 결과가 아닙니다.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
                     Text("화자를 확인해 이름과 역할을 입력하세요. 자동 분리는 틀릴 수 있으며, 비워 둔 정보는 추측하지 않습니다.")
                         .font(.caption).foregroundStyle(.secondary)
                     ForEach($notes.profiles) { $profile in
+                        let sample = document.sample(for: profile.id)
+                        let active = library.speakerSample?.speaker == profile.id
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                if let sample = document.segments.first(where: { $0.speaker == profile.id }) {
-                                    Button { library.playSample(at: sample.start) } label: { Image(systemName: "play.fill") }
-                                        .buttonStyle(DocumentButtonStyle()).help("이 화자 발화 8초 듣기")
-                                        .accessibilityLabel("\(profile.id) 발화 듣기")
+                                if let sample {
+                                    Button { library.playSample(sample) } label: {
+                                        Image(systemName: active ? "stop.fill" : "play.fill")
+                                            .foregroundStyle(active ? Theme.blue : Color.primary)
+                                    }
+                                        .buttonStyle(DocumentButtonStyle()).help(active ? "화자 재생 정지" : "이 화자 발화 듣기 (최대 8초)")
+                                        .accessibilityLabel("\(profile.id) \(active ? "재생 정지" : "발화 듣기")")
                                         .disabled(unavailable || library.isLoading)
                                 }
                                 Text(profile.id).font(.subheadline.bold()).frame(minWidth: 55, alignment: .leading)
                                 TextField("이름", text: $profile.name).accessibilityLabel("\(profile.id) 이름")
                                 TextField("역할 · 예: 진행, 개발", text: $profile.role).accessibilityLabel("\(profile.id) 역할")
                             }.textFieldStyle(.roundedBorder)
-                            if let sample = document.segments.first(where: { $0.speaker == profile.id }) {
+                            if active, let playback = library.speakerSample {
+                                HStack {
+                                    Label(library.isPreparingSample ? "\(profile.id) 재생 준비 중" : "\(profile.id) 재생 중", systemImage: "waveform")
+                                    Text("\(RecordingLibrary.time(library.position)) / \(RecordingLibrary.time(playback.end))")
+                                        .monospacedDigit()
+                                }.font(.caption.bold()).foregroundStyle(Theme.blue)
+                                ProgressView(value: min(max(library.position - playback.start, 0), playback.end - playback.start),
+                                             total: playback.end - playback.start).tint(Theme.blue)
+                            }
+                            if let sample {
                                 Text("\(RecordingLibrary.time(sample.start))  \(sample.text)")
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
-                        }
+                        }.padding(8)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(active ? Theme.blue.opacity(0.1) : Color.clear))
                     }.disabled(notes.isGenerating || recorder.isTranscribing)
                     Button("화자 정보 저장") { notes.saveProfiles() }.disabled(busy)
                     if !document.warnings.isEmpty {
@@ -150,6 +197,6 @@ struct MeetingWorkflowView: View {
             }
         }.padding(20).card()
             .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
-            .onChange(of: recording.folder) { _, _ in maxRemoteSpeakers = 0 }
+            .onChange(of: recording.folder) { _, _ in maxRemoteSpeakers = 0; maxMicrophoneSpeakers = 0 }
     }
 }

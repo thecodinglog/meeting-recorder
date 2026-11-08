@@ -32,6 +32,53 @@ private struct RecordingFixture {
 }
 
 struct RecordingStoreTests {
+    @Test @MainActor func speakerSampleShowsIdentityTogglesAndStopsAtItsEnd() async throws {
+        let f = try RecordingFixture(); defer { f.remove() }
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        let first = Transcriber.Segment(start: 0.2, end: 0.7, speaker: "나", text: "첫 발화")
+        let second = Transcriber.Segment(start: 1.0, end: 1.6, speaker: "상대방1", text: "다른 발화")
+        library.playSample(first)
+        #expect(library.speakerSample?.speaker == "나")
+        #expect(library.speakerSample?.end == 0.7)
+        library.playSample(first)
+        #expect(library.speakerSample == nil)
+        #expect(!library.isPlaying)
+        // 연속 클릭에서 오래된 seek 완료가 새 화자나 정지 상태를 덮어쓰지 않아야 한다.
+        library.playSample(first)
+        library.playSample(second)
+        #expect(library.speakerSample?.speaker == "상대방1")
+        for _ in 0..<40 where library.speakerSample != nil {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(library.speakerSample == nil)
+        #expect(!library.isPlaying)
+        #expect(abs(library.position - 1.6) < 0.15)
+        library.playSample(first)
+        library.seek(to: 2)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(library.speakerSample == nil)
+        #expect(!library.isPlaying)
+        library.playSample(second)
+        await library.select(try #require(library.selected))
+        #expect(library.speakerSample == nil)
+        #expect(!library.isPlaying)
+    }
+
+    @Test @MainActor func speakerSampleDoesNotPlayRemovedAudioAfterTrimming() async throws {
+        let f = try RecordingFixture(); defer { f.remove() }
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        library.trimStart = 1; library.trimEnd = 3
+        #expect(await library.trim(includingTracks: false))
+        library.playSample(.init(start: 0.2, end: 0.8, speaker: "나", text: "잘린 발화"))
+        #expect(library.speakerSample == nil)
+        #expect(!library.isPlaying)
+        library.playSample(.init(start: 0.8, end: 1.5, speaker: "나", text: "남은 부분"))
+        #expect(library.speakerSample?.start == 0)
+        #expect(library.speakerSample?.end == 0.5)
+        library.pause()
+    }
     @Test @MainActor func transcriptListRefreshesAfterCreationAndRegenerationWithoutResettingPlayback() async throws {
         let f = try RecordingFixture(); defer { f.remove() }
         let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)

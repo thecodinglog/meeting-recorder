@@ -125,7 +125,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
     /// 녹음 폴더면 나/상대방으로, 음성·영상 파일이면 화자1·2…로 회의록을 만든다.
     /// 여러 개를 요청하면 앞 작업이 끝난 뒤 차례로 진행한다.
-    func transcribe(_ url: URL, maxRemoteSpeakers: Int? = nil) {
+    func transcribe(_ url: URL, maxRemoteSpeakers: Int? = nil, maxMicrophoneSpeakers: Int? = nil) {
         guard !library.isBusy, !notes.isGenerating else { message = "편집·회의록 작성이 끝난 뒤 전사하세요."; return }
         let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         transcribingCount += 1
@@ -133,13 +133,18 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         transcriptionDiagnostics = nil
         message = nil
         let previous = transcribeChain
+        // 대기열에서 실행되기 전에 설정을 바꿔도 요청 당시의 모델로 처리한다.
+        let speakerEngine = SpeakerEngine.selected()
+        let splitMicrophone = UserDefaults.standard.bool(forKey: "transcription.splitMicrophone")
         transcribeChain = Task {
             await previous?.value
             transcribingSource = url
             do {
                 lastTranscript = isFolder
-                    ? try await Transcriber.transcribe(folder: url, maxRemoteSpeakers: maxRemoteSpeakers)
-                    : try await Transcriber.transcribe(file: url)
+                    ? try await Transcriber.transcribe(folder: url, maxRemoteSpeakers: maxRemoteSpeakers,
+                                                       speakerEngine: speakerEngine, splitMicrophone: splitMicrophone,
+                                                       maxMicrophoneSpeakers: maxMicrophoneSpeakers)
+                    : try await Transcriber.transcribe(file: url, speakerEngine: speakerEngine)
                 library.refreshTranscripts(completed: lastTranscript)
                 notes.load(library.selected)
             } catch {

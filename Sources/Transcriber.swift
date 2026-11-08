@@ -14,6 +14,17 @@ enum Transcriber {
     static let pythonPath = paths.pythonPath
     static let speakerModelPath = modelsFolder.appendingPathComponent("speaker-ecapa-voxceleb/embedding_model.ckpt").path
     static let diarizeScript = Bundle.main.url(forResource: "diarize", withExtension: "py")?.path ?? ""
+    static let communityScript = Bundle.main.url(forResource: "community1", withExtension: "py")?.path ?? ""
+
+    static var canUseCommunity: Bool {
+        FileManager.default.isExecutableFile(atPath: paths.communityPythonPath)
+            && FileManager.default.fileExists(atPath: paths.communityModelFolder.appendingPathComponent("config.yaml").path)
+            && FileManager.default.fileExists(atPath: communityScript)
+    }
+
+    static func canUse(_ engine: SpeakerEngine) -> Bool {
+        engine == .community1 ? canUseCommunity : canUseECAPA
+    }
 
     static let transcriptName = MeetingDocuments.transcriptName
 
@@ -59,6 +70,10 @@ enum Transcriber {
     }
 
     static var canSplitSpeakers: Bool {
+        canUseCommunity || canUseECAPA
+    }
+
+    private static var canUseECAPA: Bool {
         FileManager.default.isExecutableFile(atPath: pythonPath)
             && [speakerModelPath, diarizeScript].allSatisfy { FileManager.default.fileExists(atPath: $0) }
     }
@@ -75,7 +90,9 @@ enum Transcriber {
         }
     }
 
-    static func transcribe(folder: URL, maxRemoteSpeakers: Int? = nil) async throws -> URL {
+    static func transcribe(folder: URL, maxRemoteSpeakers: Int? = nil,
+                           speakerEngine: SpeakerEngine = .ecapa, splitMicrophone: Bool = false,
+                           maxMicrophoneSpeakers: Int? = nil) async throws -> URL {
         return try await TranscriptionDiagnostics.run(source: folder) { diagnostic in
             for path in [whisperPath, modelPath] where !FileManager.default.fileExists(atPath: path) {
                 throw Failure.missing(path)
@@ -93,10 +110,12 @@ enum Transcriber {
                 diagnostic.stage = "음성 변환 (\(file))"
                 try convertToWav(audio, wav)
                 let offset = offsets[file] ?? 0
-                var found = try await runWhisper(wav, speaker: speaker, diagnostic: diagnostic)
-                if canSplitSpeakers, found.count > 1 {
-                    found = await splitSpeakers(found, wav: wav, name: speaker, diagnostic: diagnostic,
-                                                maxSpeakers: speaker == "상대방" ? maxRemoteSpeakers : nil)
+                let displayName = speakerName(forTrack: speaker, splitMicrophone: splitMicrophone)
+                var found = try await runWhisper(wav, speaker: displayName, diagnostic: diagnostic)
+                if shouldSplitTrack(speaker, splitMicrophone: splitMicrophone), found.count > 1, canUse(speakerEngine) {
+                    found = await splitSpeakers(found, wav: wav, name: displayName, diagnostic: diagnostic,
+                                                maxSpeakers: speaker == "상대방" ? maxRemoteSpeakers : maxMicrophoneSpeakers,
+                                                engine: speakerEngine)
                 }
                 for var segment in found {
                     segment.start += offset
@@ -106,7 +125,9 @@ enum Transcriber {
             }
 
             let lines = merge(removeEcho(segments))
-            let document = TranscriptDocument(title: folder.lastPathComponent, segments: lines, warnings: diagnostic.warnings)
+            let document = TranscriptDocument(title: folder.lastPathComponent, segments: lines, warnings: diagnostic.warnings,
+                                               speakerEngine: canUse(speakerEngine) ? speakerEngine.title : "화자 구분 없음",
+                                               microphoneSeparation: splitMicrophone)
             let output = folder.appendingPathComponent(transcriptName)
             diagnostic.stage = "전사 저장"
             try JSONEncoder().encode(document).write(to: folder.appendingPathComponent(MeetingDocuments.dataName), options: .atomic)
@@ -118,7 +139,7 @@ enum Transcriber {
 
     /// 직접 고른 음성·영상 파일을 전사해 같은 폴더에 "<파일 이름> 전사.txt"를 만든다.
     /// 목소리가 한 트랙에 섞여 있으므로 나/상대방 대신 목소리로 나눈 "화자1, 화자2…"로 적는다.
-    static func transcribe(file: URL) async throws -> URL {
+    static func transcribe(file: URL, speakerEngine: SpeakerEngine = .ecapa) async throws -> URL {
         return try await TranscriptionDiagnostics.run(source: file) { diagnostic in
             for path in [whisperPath, modelPath] where !FileManager.default.fileExists(atPath: path) {
                 throw Failure.missing(path)
@@ -129,8 +150,8 @@ enum Transcriber {
             diagnostic.stage = "음성 추출 (\(file.lastPathComponent))"
             try await extractWav(file, wav)
             var segments = try await runWhisper(wav, speaker: "화자", diagnostic: diagnostic)
-            if canSplitSpeakers, segments.count > 1 {
-                segments = await splitSpeakers(segments, wav: wav, name: "화자", diagnostic: diagnostic)
+            if canUse(speakerEngine), segments.count > 1 {
+                segments = await splitSpeakers(segments, wav: wav, name: "화자", diagnostic: diagnostic, engine: speakerEngine)
             }
 
             let lines = merge(segments)
@@ -317,22 +338,35 @@ enum Transcriber {
 
     // MARK: - 화자 분리
 
+    static func shouldSplitTrack(_ name: String, splitMicrophone: Bool) -> Bool {
+        name != "나" || splitMicrophone
+    }
+
+    static func speakerName(forTrack name: String, splitMicrophone: Bool) -> String {
+        name == "나" && splitMicrophone ? "현장 화자" : name
+    }
+
     /// diarize.py로 조각을 목소리별로 묶어 "상대방1", "상대방2"…(파일은 "화자1"…)로 바꾼다.
     /// 불확실한 결과는 새 인물로 늘리지 않고 미확인으로 남긴다.
     private static func splitSpeakers(_ segments: [Segment], wav: URL, name: String,
-                                      diagnostic: TranscriptionDiagnostics, maxSpeakers: Int? = nil) async -> [Segment] {
+                                      diagnostic: TranscriptionDiagnostics, maxSpeakers: Int? = nil,
+                                      engine: SpeakerEngine) async -> [Segment] {
         do {
             diagnostic.stage = "화자 구분 (\(name))"
             let input = diagnostic.work.appendingPathComponent("\(name).segments.json")
             let spans = segments.map { ["start": $0.start, "end": $0.end] }
             try JSONSerialization.data(withJSONObject: spans).write(to: input)
 
-            var arguments = [diarizeScript, wav.path, input.path, speakerModelPath]
+            let community = engine == .community1
+            let script = community ? communityScript : diarizeScript
+            let model = community ? paths.communityModelFolder.path : speakerModelPath
+            let python = community ? paths.communityPythonPath : pythonPath
+            var arguments = [script, wav.path, input.path, model]
             if let maxSpeakers { arguments += ["--max-speakers", String(max(1, maxSpeakers))] }
-            let output = try await LocalCommand.run(executable: URL(fileURLWithPath: pythonPath),
+            let output = try await LocalCommand.run(executable: URL(fileURLWithPath: python),
                 arguments: arguments,
                 environment: ProcessInfo.processInfo.environment, timeout: 1800)
-            guard output.status == 0 else { throw Failure.missing("diarize.py 종료 코드 \(output.status)") }
+            guard output.status == 0 else { throw Failure.missing("\(community ? "Community-1" : "ECAPA") 종료 코드 \(output.status)") }
             let result = try JSONDecoder().decode(SpeakerResult.self, from: output.stdout)
             let labeled = try applyingSpeakers(result, to: segments, name: name)
             diagnostic.warnings += (result.warnings ?? []).map { "\(name): \($0)" }
@@ -368,10 +402,10 @@ enum Transcriber {
     // MARK: - 정리
 
     /// 스피커폰 소리가 마이크로 다시 들어와 같은 말이 "나"로도 적힌 경우를 지운다.
-    private static func removeEcho(_ segments: [Segment]) -> [Segment] {
+    static func removeEcho(_ segments: [Segment]) -> [Segment] {
         let others = segments.filter { $0.speaker.hasPrefix("상대방") }
         return segments.filter { segment in
-            guard segment.speaker.hasPrefix("나") else { return true }
+            guard segment.speaker.hasPrefix("나") || segment.speaker.hasPrefix("현장 화자") else { return true }
             return !others.contains { other in
                 other.start < segment.end + 1 && segment.start < other.end + 1 && similar(segment.text, other.text)
             }

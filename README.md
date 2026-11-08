@@ -87,6 +87,16 @@ Whisper 모델은 약 1.6GB입니다. VAD 모델은 선택 사항이며 무음 �
 
 ### 화자 구분 설치(선택, Apple Silicon)
 
+전사 화면의 **화자 구분 방식**에서 **기존 ECAPA**(기본) 또는 **Community-1**을 선택합니다. 설치되어 있다는 이유로 모델을 자동 교체하지 않습니다. 선택은 저장되며 다음 전사부터 적용됩니다. 현재 전사에 기록된 모델은 회의록 작성 영역의 **현재 결과**에 별도로 표시합니다. **마이크 화자 구분 (대면 회의)**을 끄면 마이크 발화 전체를 `나` 한 명으로 표시하며 이는 인원 추정이 아닙니다. 여러 사람이 같은 마이크에 녹음된 회의에서는 켜면 `현장 화자1`, `현장 화자2`로 표시하며, 필요하면 **마이크 화자 수 상한**에 본인을 포함한 참석자 수를 지정하세요. **상대방 수 상한**은 시스템 오디오에만 적용됩니다. 새 전사에는 마이크 구분 여부도 기록합니다.
+
+화자 옆 재생 버튼은 비교적 긴 대표 발화를 최대 8초, 해당 발화가 끝나는 시점까지만 재생합니다. 재생 행은 강조되고 화자명·진행 시간·정지 버튼을 표시합니다. 같은 버튼을 다시 누르거나 다른 구간을 탐색하면 샘플 재생이 종료됩니다.
+
+Community-1 전용 Python 환경의 기본 위치는 `~/Library/Application Support/MeetingRecorder/community1-venv/bin/python`, 모델은 `~/models/speaker-diarization-community-1`입니다. 모델 폴더에는 `config.yaml`, `segmentation`, `embedding`, `plda`가 필요합니다. 다운로드 시 Hugging Face 이용 동의·인증이 필요하며, 앱은 설치된 모델만 오프라인으로 읽습니다. 사용 통계 전송도 끕니다. `transcription.communityPythonPath`, `transcription.communityModelFolder` 설정으로 위치를 바꿀 수 있습니다.
+
+Community-1의 자동 모드는 아래 ECAPA의 10명 상한을 사용하지 않습니다. UI에서 인원 상한을 선택하면 Community-1의 `max_speakers` 옵션에 전달합니다. 화자 구분 실행이 실패하면 경고를 표시하고 번호 없는 기본 화자로 전사를 보존합니다.
+
+아래는 기존 ECAPA 설치 방법입니다.
+
 ```sh
 brew install python@3.12
 MR_VENV="$HOME/Library/Application Support/MeetingRecorder/venv"

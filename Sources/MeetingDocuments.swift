@@ -16,6 +16,17 @@ struct TranscriptDocument: Codable {
     var title: String
     var segments: [Transcriber.Segment]
     var warnings: [String] = []
+    var speakerEngine: String? = nil
+    var microphoneSeparation: Bool? = nil
+
+    /// 짧은 추임새보다 길게 말한 구간을 들려주되 최대 8초까지만 재생한다.
+    func sample(for speaker: String) -> Transcriber.Segment? {
+        segments.filter { $0.speaker == speaker && $0.end > $0.start }
+            .sorted {
+                let a = min(8, $0.end - $0.start), b = min(8, $1.end - $1.start)
+                return a == b ? $0.start < $1.start : a > b
+            }.first
+    }
 
     var speakerIDs: [String] {
         var seen = Set<String>()
