@@ -24,7 +24,6 @@ private final class PhoneRecorder: MeetingRecordingControl {
     var isRecording = false
     var isStarting = false
     var isSaving = false
-    var isEditing = false
     var starts = 0
     var stops = 0
     func start() { starts += 1; isRecording = true }
@@ -122,12 +121,12 @@ struct PhoneAutoRecordTests {
         #expect(f.recorder.starts == 1)
         f.recorder.stop()
     }
-    @Test func savingOrEditingDelaysStartWithoutDuplicatingIt() {
+    @Test func savingDelaysStartWithoutDuplicatingIt() {
         let f = PhoneFixture(automatic: true); defer { f.cleanup() }
-        f.recorder.isEditing = true
+        f.recorder.isSaving = true
         f.phoneStarts()
         #expect(f.recorder.starts == 0)
-        f.recorder.isEditing = false
+        f.recorder.isSaving = false
         f.watcher.poll(); f.watcher.poll()
         #expect(f.recorder.starts == 1)
         f.recorder.stop()

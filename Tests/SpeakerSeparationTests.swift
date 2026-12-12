@@ -3,25 +3,6 @@ import Testing
 @testable import MeetingRecorder
 
 struct SpeakerSeparationTests {
-    @Test func sharedMicrophoneDoesNotClaimEverySpeakerIsMe() throws {
-        #expect(Transcriber.speakerName(forTrack: "나", splitMicrophone: false) == "나")
-        let name = Transcriber.speakerName(forTrack: "나", splitMicrophone: true)
-        #expect(name == "현장 화자")
-        #expect(Transcriber.speakerName(forTrack: "상대방", splitMicrophone: true) == "상대방")
-        let labeled = try Transcriber.applyingSpeakers(.init(labels: [1, 2, 0], speakers: 2),
-                                                       to: segments(3), name: name)
-        #expect(labeled.map(\.speaker) == ["현장 화자1", "현장 화자2", "현장 화자(미확인)"])
-        let echo = Transcriber.Segment(start: 1, end: 2, speaker: "현장 화자1", text: "동일한 문장입니다")
-        let remote = Transcriber.Segment(start: 1, end: 2, speaker: "상대방1", text: echo.text)
-        #expect(Transcriber.removeEcho([echo, remote]).map(\.speaker) == ["상대방1"])
-    }
-
-    @Test func microphoneIsOneSpeakerUnlessExplicitlyShared() {
-        #expect(!Transcriber.shouldSplitTrack("나", splitMicrophone: false))
-        #expect(Transcriber.shouldSplitTrack("나", splitMicrophone: true))
-        #expect(Transcriber.shouldSplitTrack("상대방", splitMicrophone: false))
-    }
-
     @Test func representativeSamplePrefersLongSpeechOverAnInterjection() {
         let document = TranscriptDocument(title: "회의", segments: [
             .init(start: 0, end: 0.3, speaker: "상대방1", text: "네"),

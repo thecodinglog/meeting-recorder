@@ -1,6 +1,21 @@
 import AVFoundation
 
 enum AudioSamples {
+    static func silence(matching sample: CMSampleBuffer) throws -> CMSampleBuffer {
+        guard let description = sample.formatDescription,
+              let pcm = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(cmAudioFormatDescription: description),
+                                         frameCapacity: AVAudioFrameCount(sample.numSamples)) else {
+            throw CaptureFailure.message("무음 버퍼를 만들지 못했습니다.")
+        }
+        pcm.frameLength = pcm.frameCapacity
+        for buffer in UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList) {
+            guard let data = buffer.mData else { throw CaptureFailure.message("무음 버퍼가 비어 있습니다.") }
+            memset(data, 0, Int(buffer.mDataByteSize))
+        }
+        return try copy(pcm.audioBufferList, format: pcm.format, frames: sample.numSamples,
+                        time: sample.presentationTimeStamp)
+    }
+
     /// HAL 버퍼는 콜백 뒤 재사용되므로 CMSampleBuffer가 소유하는 메모리로 복사한다.
     static func copy(_ data: UnsafePointer<AudioBufferList>, format: AVAudioFormat,
                      frames: Int, time: CMTime) throws -> CMSampleBuffer {
@@ -32,6 +47,8 @@ final class AudioNormalizer {
     init(channels: AVAudioChannelCount) {
         target = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: channels)!
     }
+
+    func reset() { converter = nil }
 
     func convert(_ sample: CMSampleBuffer) throws -> CMSampleBuffer? {
         guard let description = sample.formatDescription else {

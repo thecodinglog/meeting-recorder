@@ -4,11 +4,20 @@ import Testing
 
 struct TranscriptionAudioTests {
     @Test(arguments: [AVAudioChannelCount(1), AVAudioChannelCount(2)])
-    func aacConversionStopsAtEndOfFileAndPreservesAllSamples(channels: AVAudioChannelCount) throws {
+    func pcmTranscriptionAudioPreservesDuration(channels: AVAudioChannelCount) async throws {
+        try await checkConversion(channels: channels, inputFormat: "wav")
+    }
+
+    @Test(arguments: [AVAudioChannelCount(1), AVAudioChannelCount(2)])
+    func aacTranscriptionAudioPreservesDuration(channels: AVAudioChannelCount) async throws {
+        try await checkConversion(channels: channels, inputFormat: "m4a")
+    }
+
+    private func checkConversion(channels: AVAudioChannelCount, inputFormat: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("TranscriptionAudio-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let input = root.appendingPathComponent("input.m4a")
+        let input = root.appendingPathComponent("input.\(inputFormat)")
         let output = root.appendingPathComponent("output.wav")
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: channels)!
         // 입력 버퍼의 배수가 아닌 길이로 마지막 부분 버퍼와 EOF 처리를 검증한다.
@@ -20,12 +29,14 @@ struct TranscriptionAudioTests {
             }
         }
         do {
-            let file = try AVAudioFile(forWriting: input, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 48_000, AVNumberOfChannelsKey: channels])
+            let settings: [String: Any] = inputFormat == "m4a"
+                ? [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: channels]
+                : format.settings
+            let file = try AVAudioFile(forWriting: input, settings: settings)
             try file.write(from: pcm)
         }
         let original = try AVAudioFile(forReading: input)
-        try Transcriber.convertToWav(input, output)
+        try await RecordingAudio.writeMono(input, to: output, sampleRate: 16_000)
         let converted = try AVAudioFile(forReading: output)
         #expect(converted.fileFormat.sampleRate == 16_000)
         #expect(converted.fileFormat.channelCount == 1)

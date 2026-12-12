@@ -60,10 +60,14 @@ struct RecordingRecoveryTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.journal.path))
         for name in ["시스템", "마이크", "전체"] {
             let file = try AVAudioFile(forReading: fixture.folder.appendingPathComponent(name + ".m4a"))
-            #expect(file.length >= 47_000)
+            // 24kHz 모노로 저장한다. 1초 분량이면 24,000프레임 안팎이다.
+            #expect(file.fileFormat.sampleRate == 24_000)
+            #expect(file.fileFormat.channelCount == 1)
+            #expect(file.length >= 23_500)
             let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_800)!
             try file.read(into: pcm)
-            #expect((0..<Int(pcm.frameLength)).map { abs(pcm.floatChannelData![0][$0]) }.max()! > 0.1)
+            // 시스템 소리는 좌 0.3, 우 -0.2를 모노로 합치므로 0.05 안팎이 된다.
+            #expect((0..<Int(pcm.frameLength)).map { abs(pcm.floatChannelData![0][$0]) }.max()! > 0.03)
         }
         let offsets = try JSONDecoder().decode([String: Double].self,
             from: Data(contentsOf: fixture.folder.appendingPathComponent(".tracks.json")))

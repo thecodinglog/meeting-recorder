@@ -57,6 +57,25 @@ struct RecordingActivityTests {
         #expect(spy.ended == 3)
     }
 
+    @Test func displayStaysOnOnlyWhenRequested() {
+        let spy = ActivitySpy()
+        let activity = spy.makeActivity()
+        activity.update(isRecording: true, preventSleep: true, keepDisplayOn: false)
+        #expect(spy.started[0].contains(.idleSystemSleepDisabled))
+        #expect(!spy.started[0].contains(.idleDisplaySleepDisabled))
+
+        activity.update(isRecording: true, preventSleep: true, keepDisplayOn: true)
+        #expect(spy.started[1].contains(.idleSystemSleepDisabled))
+        #expect(spy.started[1].contains(.idleDisplaySleepDisabled))
+        #expect(spy.ended == 1)
+        #expect(spy.live.count == 1)
+
+        // 잠자기를 막지 않으면 화면 설정과 무관하게 화면도 막지 않는다.
+        activity.update(isRecording: true, preventSleep: false, keepDisplayOn: true)
+        #expect(!spy.started[2].contains(.idleSystemSleepDisabled))
+        #expect(!spy.started[2].contains(.idleDisplaySleepDisabled))
+    }
+
     @Test func repeatedRecordingsAndStopsDoNotLeakActivities() {
         let spy = ActivitySpy()
         let activity = spy.makeActivity()

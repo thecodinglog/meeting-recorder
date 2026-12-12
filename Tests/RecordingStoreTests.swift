@@ -26,12 +26,88 @@ private struct RecordingFixture {
         pcm.frameLength = pcm.frameCapacity
         for i in 0..<Int(pcm.frameLength) { pcm.floatChannelData![0][i] = 0.2 * sin(Float(i) * 2 * .pi * 440 / 48_000) }
         let file = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC,
-                                                             AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1])
+                                                             AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1,
+                                                             AVEncoderBitRateKey: 96_000])
         try file.write(from: pcm)
     }
 }
 
 struct RecordingStoreTests {
+    @Test func transcriptionTrackUsesItsOwnFileAndTimelineOffset() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let renamed = try await f.store.rename(f.item(), to: "회의 제목")
+        for (track, name, offset) in [(TranscriptionTrack.full, "회의 제목.m4a", 0.0),
+                                      (.microphone, "마이크.m4a", 1.2), (.system, "시스템.m4a", 0.5)] {
+            try await renamed.withTranscriptionAudio(track) { file, start in
+                #expect(file.lastPathComponent == name)
+                #expect(start == offset)
+            }
+        }
+        try FileManager.default.removeItem(at: f.folder.appendingPathComponent("마이크.m4a"))
+        #expect(TranscriptionTrack.availableTracks(in: [f.folder]) == [.full, .system])
+        await #expect(throws: RecordingError.self) {
+            try await renamed.withTranscriptionAudio(.microphone) { _, _ in }
+        }
+    }
+
+    @Test func compactAudioAddsSmallerCopyWithoutChangingOriginal() async throws {
+        let f = try RecordingFixture(); defer { f.remove() }
+        let recording = try f.item()
+        let original = try Data(contentsOf: recording.audio)
+        let compact = recording.folder.appendingPathComponent(RecordingStore.compactAudioName)
+
+        #expect(try await RecordingStore.playbackMetadata(for: recording).canCreateCompactAudio)
+        let sizes = try await f.store.createCompactAudio(for: recording)
+        #expect(sizes.originalBytes == original.count)
+        #expect(sizes.compactBytes == (try Data(contentsOf: compact).count))
+        #expect(sizes.compactBytes < sizes.originalBytes)
+        #expect(try Data(contentsOf: recording.audio) == original)
+        #expect(abs(try await RecordingStore.duration(compact) - 4) < 0.1)
+        #expect(try await !RecordingStore.playbackMetadata(for: recording).canCreateCompactAudio)
+        let modified = try compact.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        _ = try await f.store.createCompactAudio(for: recording)
+        #expect(try compact.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == modified)
+        try Data([0]).write(to: compact)
+        #expect(try await RecordingStore.playbackMetadata(for: recording).canCreateCompactAudio)
+    }
+
+    @Test @MainActor func speechRecordingOmitsCompressionAndRejectsRedundantEncoding() async throws {
+        let f = try RecordingFixture(); defer { f.remove() }
+        let recording = try f.item()
+        let mixed = f.folder.appendingPathComponent("새 녹음.m4a")
+        try await Mixer.mix([Track(url: recording.audio, startTime: .zero)], to: mixed)
+        try FileManager.default.removeItem(at: recording.audio)
+        try FileManager.default.moveItem(at: mixed, to: recording.audio)
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        #expect(library.duration > 0)
+        #expect(!library.canCreateCompactAudio)
+        await #expect(throws: RecordingError.self) { _ = try await f.store.createCompactAudio(for: recording) }
+        #expect(!FileManager.default.fileExists(atPath: f.folder.appendingPathComponent(RecordingStore.compactAudioName).path))
+    }
+
+    @Test func transcriptionUsesFullAudioEvenWhenCompactCopyIsSelected() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("RecordingTests-\(UUID().uuidString)")
+        let root = directory.resolvingSymlinksInPath().standardizedFileURL
+        let folder = root.appendingPathComponent("회의", isDirectory: true)
+        let full = folder.appendingPathComponent("전체.m4a")
+        let track = folder.appendingPathComponent("시스템.m4a")
+        let compact = folder.appendingPathComponent(RecordingStore.compactAudioName)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for file in [full, track, compact] { try Data(file.lastPathComponent.utf8).write(to: file) }
+
+        let imported = try await RecordingImport.prepare(compact, in: root, managedFolders: [root])
+        #expect(imported.path == folder.path)
+        let item = try RecordingStore.recording(in: imported)
+        let selectedAudio = try await item.withFullAudio { $0 }
+        #expect(try Data(contentsOf: selectedAudio) == Data(full.lastPathComponent.utf8))
+
+        for file in [full, track] { try FileManager.default.removeItem(at: file) }
+        #expect(throws: RecordingError.self) { try RecordingStore.recording(in: folder) }
+    }
+
     @Test @MainActor func speakerSampleShowsIdentityTogglesAndStopsAtItsEnd() async throws {
         let f = try RecordingFixture(); defer { f.remove() }
         let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)

@@ -12,6 +12,8 @@ final class AudioSink: NSObject, @unchecked Sendable {
     private let microphone: TrackWriter
     private let systemNormalizer = AudioNormalizer(channels: 2)
     private let microphoneNormalizer = AudioNormalizer(channels: 1)
+    private var microphoneMuted = false
+    private var microphoneResumeTime: CMTime = .negativeInfinity
     private var inputFailure: Error?
     private var journal: RecordingJournal?
 
@@ -26,13 +28,26 @@ final class AudioSink: NSObject, @unchecked Sendable {
         microphone = TrackWriter(url: folder.appendingPathComponent("마이크.m4a"))
     }
 
+    func setMicrophoneMuted(_ muted: Bool, at time: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) {
+        queue.sync {
+            guard muted != microphoneMuted else { return }
+            microphoneMuted = muted
+            if !muted { microphoneResumeTime = time }
+            microphoneNormalizer.reset()
+            levelLock.withLock { microphonePeak = 0 }
+        }
+    }
+
     /// 두 캡처 모두 queue에서 호출한다. 파일 쓰기와 변환기의 동시 접근을 막는다.
     func append(_ sampleBuffer: CMSampleBuffer, microphone isMicrophone: Bool) {
         guard sampleBuffer.isValid, sampleBuffer.numSamples > 0 else { return }
         guard inputFailure == nil else { return }
         do {
             let normalizer = isMicrophone ? microphoneNormalizer : systemNormalizer
-            guard let sample = try normalizer.convert(sampleBuffer) else { return }
+            // 다시 켠 뒤 늦게 도착한 마이크 버퍼도 캡처 시각으로 걸러낸다.
+            let silence = isMicrophone && (microphoneMuted || sampleBuffer.presentationTimeStamp < microphoneResumeTime)
+            let input = silence ? try AudioSamples.silence(matching: sampleBuffer) : sampleBuffer
+            guard let sample = try normalizer.convert(input) else { return }
             if journal == nil { journal = try RecordingJournal(folder: folder) }
             try journal?.append(sample, microphone: isMicrophone)
             let writer = isMicrophone ? microphone : system
@@ -165,11 +180,14 @@ final class TrackWriter {
             \(asbd.mChannelsPerFrame, privacy: .public)ch \(asbd.mBitsPerChannel, privacy: .public)bit \
             flags=\(asbd.mFormatFlags, privacy: .public)
             """)
-        // 비트레이트는 지정하지 않는다. 16·24kHz 블루투스 마이크에서 높은 값을 주면 인코더가 거부한다.
+        // 말소리를 알아듣는 용도라 24kHz 모노 48kbps로 저장한다("용량 줄이기"와 같은 형식).
+        // 48kHz 스테레오·기본 비트레이트보다 파일과 인코딩 부하가 크게 줄어든다.
+        // 입력은 AudioNormalizer가 항상 48kHz로 맞추므로 블루투스 마이크에서도 이 비트레이트를 쓸 수 있다.
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: asbd.mSampleRate,
-            AVNumberOfChannelsKey: min(max(Int(asbd.mChannelsPerFrame), 1), 2),
+            AVSampleRateKey: RecordingAudio.speechSampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: RecordingAudio.speechBitRate,
         ]
         do {
             let writer = try AVAssetWriter(outputURL: url, fileType: .m4a)

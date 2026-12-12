@@ -5,7 +5,7 @@ import Combine
 final class MeetingNotesModel: ObservableObject {
     @Published private(set) var document: TranscriptDocument?
     @Published private(set) var folder: URL?
-    @Published var profiles: [SpeakerProfile] = []
+    @Published var profiles: [SpeakerProfile] = [] { didSet { currentFingerprint = nil } }
     @Published var provider: MeetingLLMProvider = MeetingLLMProvider(rawValue: UserDefaults.standard.string(forKey: "minutes.provider") ?? "") ?? .codex {
         didSet { UserDefaults.standard.set(provider.rawValue, forKey: "minutes.provider") }
     }
@@ -20,42 +20,37 @@ final class MeetingNotesModel: ObservableObject {
     @Published private(set) var modelListError: String?
     @Published private(set) var statuses: [MeetingLLMStatus] = []
     @Published private(set) var checking = false
-    @Published private(set) var isGenerating = false
-    @Published private(set) var progress = ""
     @Published private(set) var error: String?
     @Published private(set) var message: String?
     @Published private(set) var minutesURL: URL?
-    private var job: Task<Void, Never>?
-    typealias Generator = (TranscriptDocument, [SpeakerProfile], MeetingLLMProvider, String, String,
-                          @escaping @Sendable (String) async -> Void) async throws -> String
-    private let generator: Generator
-
-    init(generator: @escaping Generator = { document, profiles, provider, model, request, progress in
-        try await MeetingLLM.generate(document: document, profiles: profiles, provider: provider,
-                                      model: model, request: request, progress: progress)
-    }) { self.generator = generator }
+    private var savedProfiles: [SpeakerProfile] = []
+    private var savedMinutesFingerprint: String?
+    private var currentFingerprint: String?
 
     var selectedStatus: MeetingLLMStatus? { statuses.first { $0.provider == provider } }
     var models: [MeetingModelOption] { provider == .codex ? codexModels : MeetingModels.claude }
     var model: String { provider == .codex ? codexModel : claudeModel }
     var isCurrent: Bool {
-        guard minutesURL != nil, let document, let folder else { return false }
-        return MeetingDocuments.minutesAreCurrent(document: document, profiles: profiles, in: folder)
+        guard minutesURL != nil, let document, let savedMinutesFingerprint else { return false }
+        if currentFingerprint == nil { currentFingerprint = MeetingDocuments.fingerprint(document, profiles: profiles) }
+        return currentFingerprint == savedMinutesFingerprint
     }
 
     func load(_ recording: SavedRecording?) {
-        guard !isGenerating else { return }
-        if let document, let folder { try? MeetingDocuments.saveProfiles(profiles, document: document, in: folder) }
+        try? persistProfileChanges()
+        if folder != recording?.folder { extraRequest = "" }
         folder = recording?.folder
-        document = nil; profiles = []; minutesURL = nil; error = nil; message = nil; extraRequest = ""
+        document = nil; profiles = []; minutesURL = nil; error = nil; message = nil
+        savedProfiles = []
+        savedMinutesFingerprint = nil
         guard let recording else { return }
-        let minutes = recording.folder.appendingPathComponent(MeetingDocuments.minutesName)
-        if FileManager.default.fileExists(atPath: minutes.path) { minutesURL = minutes }
+        refreshMinutes(in: recording.folder)
         guard MeetingDocuments.transcriptURL(in: recording.folder) != nil else { return }
         do {
             let loaded = try MeetingDocuments.load(in: recording.folder, title: recording.title)
             document = loaded
             profiles = MeetingDocuments.profiles(for: loaded, in: recording.folder)
+            savedProfiles = profiles
         } catch { self.error = error.localizedDescription }
     }
 
@@ -73,48 +68,61 @@ final class MeetingNotesModel: ObservableObject {
         checking = false
     }
 
+    func refreshMinutes(in updatedFolder: URL) {
+        guard updatedFolder == folder else { return }
+        let file = updatedFolder.appendingPathComponent(MeetingDocuments.minutesName)
+        minutesURL = FileManager.default.fileExists(atPath: file.path) ? file : nil
+        savedMinutesFingerprint = (try? Data(contentsOf: updatedFolder.appendingPathComponent(MeetingDocuments.metadataName)))
+            .flatMap { try? JSONDecoder().decode(MeetingDocuments.MinutesMetadata.self, from: $0) }?.fingerprint
+    }
+
+    func persistProfileChanges() throws {
+        guard let document, let folder, savedProfiles != profiles else { return }
+        try MeetingDocuments.saveProfiles(profiles, document: document, in: folder)
+        savedProfiles = profiles
+    }
+
     func saveProfiles() {
-        guard let document, let folder else { return }
+        guard document != nil else { return }
         do {
-            try MeetingDocuments.saveProfiles(profiles, document: document, in: folder)
+            try persistProfileChanges()
             message = "화자 정보를 저장했습니다."
             error = nil
         } catch { self.error = "화자 정보 저장 실패: \(error.localizedDescription)" }
     }
+}
 
-    func generate(onComplete: @escaping () -> Void) {
-        guard !isGenerating, let document, let folder, !document.segments.isEmpty else { return }
-        let profiles = profiles, provider = provider, model = model, request = extraRequest
-        do { try MeetingDocuments.saveProfiles(profiles, document: document, in: folder) }
-        catch { self.error = error.localizedDescription; return }
-        isGenerating = true; error = nil; message = nil; progress = "계정 연결 확인 중…"
-        job = Task {
-            defer { isGenerating = false; job = nil; progress = "" }
-            do {
-                let text = try await generator(document, profiles, provider, model, request) { [self] value in
-                        await updateProgress(value)
-                    }
-                try Task.checkCancellation()
-                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw RecordingError.invalid("AI가 빈 회의록을 반환했습니다.") }
-                let destination = folder.appendingPathComponent(MeetingDocuments.minutesName)
-                // 실패하면 이전 회의록을 유지한다. 메타데이터가 없으면 기존 결과를 최신으로 표시하지 않는다.
-                let metadata = MeetingDocuments.MinutesMetadata(fingerprint: MeetingDocuments.fingerprint(document, profiles: profiles),
-                    provider: provider.rawValue, model: model, createdAt: Date())
-                let data = try JSONEncoder().encode(metadata)
-                let metadataURL = folder.appendingPathComponent(MeetingDocuments.metadataName)
-                if FileManager.default.fileExists(atPath: metadataURL.path) { try FileManager.default.removeItem(at: metadataURL) }
-                try text.write(to: destination, atomically: true, encoding: .utf8)
-                try data.write(to: metadataURL, options: .atomic)
-                minutesURL = destination
-                message = "회의록을 저장했습니다. 결정사항과 담당자를 확인해 주세요."
-                onComplete()
-            } catch is CancellationError {
-                message = "회의록 작성을 취소했습니다."
-            } catch { self.error = "회의록 작성 실패: \(error.localizedDescription)" }
+/// 대기열에는 작성 옵션만 보관하고, 실행 차례가 오면 해당 폴더의 전사와 화자를 읽는다.
+struct MeetingMinutesRequest {
+    let title: String
+    let provider: MeetingLLMProvider
+    let model: String
+    let extraRequest: String
+
+    typealias Generator = (TranscriptDocument, [SpeakerProfile], MeetingLLMProvider, String, String,
+                           @escaping @Sendable (String) async -> Void) async throws -> String
+
+    func run(in folder: URL, progress: @escaping @Sendable (String) async -> Void,
+             generator: Generator = { document, profiles, provider, model, request, progress in
+                 try await MeetingLLM.generate(document: document, profiles: profiles, provider: provider,
+                                               model: model, request: request, progress: progress)
+             }) async throws -> URL {
+        let document = try MeetingDocuments.load(in: folder, title: title)
+        guard !document.segments.isEmpty else { throw RecordingError.invalid("전사에 발화가 없습니다.") }
+        let profiles = MeetingDocuments.profiles(for: document, in: folder)
+        let text = try await generator(document, profiles, provider, model, extraRequest, progress)
+        try Task.checkCancellation()
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw RecordingError.invalid("AI가 빈 회의록을 반환했습니다.")
         }
+        let destination = folder.appendingPathComponent(MeetingDocuments.minutesName)
+        let metadata = MeetingDocuments.MinutesMetadata(fingerprint: MeetingDocuments.fingerprint(document, profiles: profiles),
+                                                       provider: provider.rawValue, model: model, createdAt: Date())
+        let data = try JSONEncoder().encode(metadata)
+        let metadataURL = folder.appendingPathComponent(MeetingDocuments.metadataName)
+        if FileManager.default.fileExists(atPath: metadataURL.path) { try FileManager.default.removeItem(at: metadataURL) }
+        try text.write(to: destination, atomically: true, encoding: .utf8)
+        try data.write(to: metadataURL, options: .atomic)
+        return destination
     }
-
-    private func updateProgress(_ value: String) { progress = value }
-
-    func cancel() { job?.cancel() }
 }

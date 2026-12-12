@@ -2,6 +2,11 @@ import AppKit
 import AVFoundation
 import Combine
 
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published fileprivate(set) var position: Double = 0
+}
+
 /// 목록·재생기를 메뉴바와 편집 창에서 공유한다. 창을 닫아도 재생 위치를 유지한다.
 @MainActor
 final class RecordingLibrary: ObservableObject {
@@ -9,9 +14,23 @@ final class RecordingLibrary: ObservableObject {
     @Published private(set) var selected: SavedRecording?
     @Published private(set) var transcripts: [SavedTranscript] = []
     @Published private(set) var minutesFolders: Set<URL> = []
-    private var completedTranscripts: [URL] = []
+    private(set) var transcriptByFolder: [URL: URL] = [:]
+    @Published private(set) var documentRevision = UUID()
+    private var completedTranscripts: Set<URL> = []
+    var isBrowsingRecordings = false
+    var activeRecordingFolder: URL?
+    var canModifyRecording: ((URL) -> Bool)?
+
+    private func canModify(_ recording: SavedRecording) -> Bool {
+        recording.folder != activeRecordingFolder && canModifyRecording?(recording.folder) != false
+    }
     @Published private(set) var duration: Double = 0
-    @Published private(set) var position: Double = 0
+    @Published private(set) var canCreateCompactAudio = false
+    let clock = PlaybackClock()
+    private(set) var position: Double {
+        get { clock.position }
+        set { if clock.position != newValue { clock.position = newValue } }
+    }
     @Published private(set) var isPlaying = false
     struct SpeakerSample: Equatable {
         let speaker: String
@@ -82,7 +101,7 @@ final class RecordingLibrary: ObservableObject {
             catch { audioLog.error("저장 폴더 조회 실패: \(error.localizedDescription, privacy: .public)") }
         }
         guard generation == refreshGeneration else { return }
-        items = found.sorted { $0.createdAt > $1.createdAt }
+        items = found.filter { $0.folder != activeRecordingFolder }.sorted { $0.createdAt > $1.createdAt }
         refreshTranscripts()
         let desired = (folder ?? selected?.folder)?.resolvingSymlinksInPath().standardizedFileURL
         if let item = items.first(where: { $0.folder == desired }) ?? items.first,
@@ -92,21 +111,55 @@ final class RecordingLibrary: ObservableObject {
     }
 
     func refreshTranscripts(completed: URL? = nil) {
-        if let completed { completedTranscripts.append(completed) }
+        if let completed { completedTranscripts.insert(completed) }
+        let titles = Dictionary(items.map { ($0.folder, $0.title) }, uniquingKeysWith: { first, _ in first })
         var seen = Set<URL>()
         minutesFolders = Set(items.filter { FileManager.default.fileExists(atPath: $0.folder.appendingPathComponent(MeetingDocuments.minutesName).path) }.map(\.folder))
-        let candidates = items.compactMap { MeetingDocuments.transcriptURL(in: $0.folder) } + completedTranscripts
+        transcriptByFolder = Dictionary(items.compactMap { item in
+            MeetingDocuments.transcriptURL(in: item.folder).map { (item.folder, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        let candidates = Array(transcriptByFolder.values) + completedTranscripts
         transcripts = candidates.compactMap { candidate -> SavedTranscript? in
             let url = candidate.resolvingSymlinksInPath().standardizedFileURL
             guard seen.insert(url).inserted,
                   let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
                   values.isRegularFile == true else { return nil }
             let title = [Transcriber.transcriptName, MeetingDocuments.legacyTranscriptName].contains(url.lastPathComponent)
-                ? (items.first { $0.folder == url.deletingLastPathComponent() }?.title ?? url.deletingLastPathComponent().lastPathComponent)
+                ? (titles[url.deletingLastPathComponent()] ?? url.deletingLastPathComponent().lastPathComponent)
                 : url.deletingPathExtension().lastPathComponent
             return SavedTranscript(url: url, title: title, modifiedAt: values.contentModificationDate ?? .distantPast)
-        }.sorted { $0.modifiedAt == $1.modifiedAt ? $0.url.path < $1.url.path : $0.modifiedAt > $1.modifiedAt }
-        completedTranscripts = completedTranscripts.filter { FileManager.default.fileExists(atPath: $0.path) }
+        }.sorted(by: SavedTranscript.newestFirst)
+        completedTranscripts = completedTranscripts.intersection(transcripts.map(\.url))
+        documentRevision = UUID()
+    }
+
+    func refreshDocument(at output: URL) async {
+        let file = output.resolvingSymlinksInPath().standardizedFileURL
+        let folder = file.deletingLastPathComponent()
+        guard let index = items.firstIndex(where: { $0.folder == folder }) else {
+            if file.lastPathComponent != MeetingDocuments.minutesName { completedTranscripts.insert(file) }
+            await refresh()
+            return
+        }
+
+        if file.lastPathComponent == MeetingDocuments.minutesName {
+            minutesFolders.insert(folder)
+        } else if let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true {
+            let original = items[index]
+            if original.transcriptOutdated, let updated = try? RecordingStore.recording(in: folder) {
+                items[index] = updated
+                if selected?.folder == folder { selected = updated }
+            }
+            let transcript = SavedTranscript(url: file, title: items[index].title,
+                                             modifiedAt: values.contentModificationDate ?? .distantPast)
+            let previous = transcriptByFolder.updateValue(file, forKey: folder)
+            var remaining = transcripts.filter { $0.url != file && $0.url != previous }
+            let insertion = remaining.firstIndex { SavedTranscript.newestFirst(transcript, $0) } ?? remaining.endIndex
+            remaining.insert(transcript, at: insertion)
+            transcripts = remaining
+        }
+        documentRevision = UUID()
     }
 
     func changeStorage(to folder: URL, folders: [URL]) async {
@@ -137,8 +190,10 @@ final class RecordingLibrary: ObservableObject {
         isLoading = true
         message = nil
         do {
-            let length = try await RecordingStore.duration(item.audio)
+            let metadata = try await RecordingStore.playbackMetadata(for: item)
             guard generation == selectionGeneration else { return }
+            let length = metadata.duration
+            canCreateCompactAudio = metadata.canCreateCompactAudio
             duration = length
             trimStart = 0
             trimEnd = length
@@ -297,7 +352,7 @@ final class RecordingLibrary: ObservableObject {
     }
 
     func rename() async {
-        guard let original = selected, !isBusy, name != original.title else { return }
+        guard let original = selected, canModify(original), !isBusy, name != original.title else { return }
         isBusy = true
         let previous = position
         unload()
@@ -316,9 +371,25 @@ final class RecordingLibrary: ObservableObject {
         }
     }
 
+    func createCompactAudio() async {
+        guard let selected, !isBusy, canCreateCompactAudio, canModify(selected) else { return }
+        isBusy = true
+        defer { isBusy = false }
+        message = "용량을 줄인 버전을 만들고 있습니다…"
+        do {
+            let result = try await store(for: selected).createCompactAudio(for: selected)
+            canCreateCompactAudio = false
+            let original = ByteCountFormatter.string(fromByteCount: Int64(result.originalBytes), countStyle: .file)
+            let compact = ByteCountFormatter.string(fromByteCount: Int64(result.compactBytes), countStyle: .file)
+            message = "같은 폴더에 ‘용량 줄인 버전.m4a’를 저장했습니다. 원본 \(original) → 축소본 \(compact)"
+        } catch {
+            message = "용량 줄이기 실패: \(error.localizedDescription)"
+        }
+    }
+
     @discardableResult
     func trim(includingTracks: Bool) async -> Bool {
-        guard let original = selected, !isBusy, canTrim else { return false }
+        guard let original = selected, canModify(original), !isBusy, canTrim else { return false }
         let start = trimStart, end = trimEnd
         isBusy = true
         unload()
@@ -376,6 +447,7 @@ final class RecordingLibrary: ObservableObject {
         player = nil
         position = 0
         duration = 0
+        canCreateCompactAudio = false
         trimStart = 0
         trimEnd = 0
         isLoading = false
@@ -397,4 +469,8 @@ struct SavedTranscript: Identifiable, Equatable {
     let url: URL
     let title: String
     let modifiedAt: Date
+
+    static func newestFirst(_ lhs: Self, _ rhs: Self) -> Bool {
+        lhs.modifiedAt == rhs.modifiedAt ? lhs.url.path < rhs.url.path : lhs.modifiedAt > rhs.modifiedAt
+    }
 }

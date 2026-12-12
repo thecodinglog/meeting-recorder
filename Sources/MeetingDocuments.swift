@@ -18,6 +18,7 @@ struct TranscriptDocument: Codable {
     var warnings: [String] = []
     var speakerEngine: String? = nil
     var microphoneSeparation: Bool? = nil
+    var track: TranscriptionTrack? = nil
 
     /// 짧은 추임새보다 길게 말한 구간을 들려주되 최대 8초까지만 재생한다.
     func sample(for speaker: String) -> Transcriber.Segment? {
@@ -37,6 +38,7 @@ struct TranscriptDocument: Codable {
     func text(profiles: [SpeakerProfile] = []) -> String {
         let names = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var lines = ["전사 · \(title)", ""]
+        if let track { lines += ["전사 트랙 · \(track.rawValue)", ""] }
         if !warnings.isEmpty { lines += warnings.map { "참고: \($0)" } + [""] }
         for segment in segments {
             let seconds = max(0, Int(segment.start))
@@ -75,6 +77,21 @@ enum MeetingDocuments {
     static let minutesName = "회의록.md"
     static let metadataName = ".minutes.json"
     static let derivedNames = [transcriptName, legacyTranscriptName, dataName, speakersName, minutesName, metadataName]
+
+    static func saveTranscript(_ document: TranscriptDocument, in folder: URL, offset: Double = 0) throws -> URL {
+        // 편집한 전체 파일의 전사는 화자 샘플 재생에 쓰는 원본 시간축으로 저장한다.
+        var document = document
+        document.segments = document.segments.map { segment in
+            var segment = segment
+            segment.start += offset
+            segment.end += offset
+            return segment
+        }
+        try JSONEncoder().encode(document).write(to: folder.appendingPathComponent(dataName), options: .atomic)
+        let output = folder.appendingPathComponent(transcriptName)
+        try document.text().write(to: output, atomically: true, encoding: .utf8)
+        return output
+    }
 
     struct SpeakerAssignments: Codable { let fingerprint: String; let profiles: [SpeakerProfile] }
     struct MinutesMetadata: Codable {

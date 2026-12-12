@@ -1,6 +1,22 @@
 import AVFoundation
 import Darwin
 
+enum TranscriptionTrack: String, Codable, CaseIterable {
+    case full = "전체"
+    case microphone = "마이크"
+    case system = "시스템"
+
+    static func availableTracks(in folders: [URL]) -> [Self] {
+        guard !folders.isEmpty else { return [.full] }
+        return allCases.filter { track in folders.allSatisfy { track.available(in: $0) } }
+    }
+
+    func available(in folder: URL) -> Bool {
+        self == .full || (try? folder.appendingPathComponent(rawValue + ".m4a")
+            .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    }
+}
+
 struct SavedRecording: Identifiable, Equatable, Sendable {
     var id: URL { folder }
     let folder: URL
@@ -9,6 +25,42 @@ struct SavedRecording: Identifiable, Equatable, Sendable {
     let createdAt: Date
     let mainOffset: Double
     let transcriptOutdated: Bool
+
+    private var trackOffsets: [String: Double] {
+        (try? Data(contentsOf: folder.appendingPathComponent(".tracks.json")))
+            .flatMap { try? JSONDecoder().decode([String: Double].self, from: $0) } ?? [:]
+    }
+
+    func withTranscriptionAudio<Result>(_ track: TranscriptionTrack, use: (URL, Double) async throws -> Result) async throws -> Result {
+        if track == .full { return try await withFullAudio { try await use($0, mainOffset) } }
+        guard track.available(in: folder) else { throw RecordingError.invalid("이 녹음에 \(track.rawValue) 트랙이 없습니다.") }
+        let file = folder.appendingPathComponent(track.rawValue + ".m4a")
+        let offset = trackOffsets[file.lastPathComponent] ?? 0
+        guard offset.isFinite, offset >= 0 else { throw RecordingError.invalid("트랙의 시작 시각 정보가 올바르지 않습니다.") }
+        return try await use(file, offset)
+    }
+
+    func withFullAudio<Result>(_ use: (URL) async throws -> Result) async throws -> Result {
+        guard RecordingStore.trackNames.contains(audio.lastPathComponent) else { return try await use(audio) }
+        let fm = FileManager.default
+        let offsets = trackOffsets
+        let tracks = try RecordingStore.trackNames.compactMap { name -> Track? in
+            let url = folder.appendingPathComponent(name)
+            guard fm.fileExists(atPath: url.path) else { return nil }
+            let offset = offsets[name] ?? 0
+            guard offset.isFinite, offset >= 0 else { throw RecordingError.invalid("트랙의 시작 시각 정보가 올바르지 않습니다.") }
+            return Track(url: url, startTime: CMTime(seconds: offset, preferredTimescale: 48_000))
+        }
+        guard tracks.count > 1 else { return try await use(audio) }
+
+        // 저장 중 합치기에 실패한 이전 녹음도 두 트랙을 모두 사용한다.
+        let temporary = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: temporary) }
+        let full = temporary.appendingPathComponent("전체.m4a")
+        try await Mixer.mix(tracks, to: full)
+        return try await use(full)
+    }
 }
 
 struct RecordingInfo: Codable {
@@ -99,6 +151,7 @@ actor RecordingStore {
     let baseFolder: URL
     private var editing = Set<URL>()
     static let trackNames = ["시스템.m4a", "마이크.m4a"]
+    static let compactAudioName = "용량 줄인 버전.m4a"
     init(baseFolder: URL) { self.baseFolder = baseFolder.resolvingSymlinksInPath().standardizedFileURL }
     var backups: RecordingBackups { RecordingBackups(folder: baseFolder.appendingPathComponent("백업", isDirectory: true)) }
 
@@ -125,7 +178,11 @@ actor RecordingStore {
             let file = folder.appendingPathComponent(info.audioFile)
             return fm.fileExists(atPath: file.path) ? file : nil
         } ?? files.first { $0.lastPathComponent == "전체.m4a" }
-            ?? files.first { $0.pathExtension.lowercased() == "m4a" && !trackNames.contains($0.lastPathComponent) }
+            ?? files.first {
+                !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension.lowercased() == "m4a"
+                    && $0.lastPathComponent.caseInsensitiveCompare(compactAudioName) != .orderedSame
+                    && !trackNames.contains($0.lastPathComponent)
+            }
             ?? files.first { trackNames.contains($0.lastPathComponent) }
         guard let audio else { throw RecordingError.invalid("재생할 녹음 파일이 없습니다.") }
         let created = info?.createdAt ?? (try? folder.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date.distantPast
@@ -141,6 +198,9 @@ actor RecordingStore {
         let target = recording.folder.appendingPathComponent("\(title).m4a")
         guard !Self.trackNames.contains(target.lastPathComponent) else {
             throw RecordingError.invalid("시스템·마이크는 트랙 이름으로 사용 중입니다. 다른 이름을 입력하세요.")
+        }
+        guard target == recording.audio || target.lastPathComponent.caseInsensitiveCompare(Self.compactAudioName) != .orderedSame else {
+            throw RecordingError.invalid("‘용량 줄인 버전’은 축소본 이름으로 사용합니다. 다른 이름을 입력하세요.")
         }
         let fm = FileManager.default
         if target != recording.audio, fm.fileExists(atPath: target.path) {
@@ -161,6 +221,60 @@ actor RecordingStore {
             throw error
         }
         return try Self.recording(in: recording.folder)
+    }
+
+    func createCompactAudio(for recording: SavedRecording) async throws -> (originalBytes: Int, compactBytes: Int) {
+        try validateFolder(recording.folder)
+        guard editing.insert(recording.folder).inserted else { throw RecordingError.invalid("이미 편집 중인 녹음입니다.") }
+        defer { editing.remove(recording.folder) }
+        let fm = FileManager.default
+        let target = recording.folder.appendingPathComponent(Self.compactAudioName)
+        guard target.lastPathComponent.caseInsensitiveCompare(recording.audio.lastPathComponent) != .orderedSame else {
+            throw RecordingError.invalid("녹음 이름을 바꾼 뒤 축소본을 만드세요.")
+        }
+        let sources = Self.compactSources(for: recording)
+        let original = try sources.reduce(0) { try $0 + ($1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
+        let metadata = try await Self.playbackMetadata(for: recording)
+        if let existing = metadata.currentCompactBytes {
+            return (original, existing)
+        }
+        guard metadata.canCreateCompactAudio else {
+            throw RecordingError.invalid("이미 작은 용량으로 저장된 녹음입니다.")
+        }
+        let stage = recording.folder.appendingPathComponent(".축소-\(UUID().uuidString).m4a")
+        defer { try? fm.removeItem(at: stage) }
+
+        let sizes = try await recording.withFullAudio { source in
+            let duration = source == recording.audio ? metadata.duration : try await Self.duration(source)
+            if source == recording.audio {
+                try await RecordingAudio.writeMono(source, to: stage, sampleRate: RecordingAudio.speechSampleRate,
+                                                   bitRate: RecordingAudio.speechBitRate)
+            } else {
+                // 합본이 없는 예전 녹음은 Mixer가 이미 축소 형식으로 임시 합본을 만들었다.
+                try fm.copyItem(at: source, to: stage)
+            }
+            guard abs(try await Self.duration(stage) - duration) <= 0.1 else {
+                throw RecordingError.invalid("축소본의 재생 길이가 원본과 다릅니다.")
+            }
+            let compact = try stage.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard compact > 0, compact < original else {
+                throw RecordingError.invalid("이 녹음은 이미 작아서 축소본을 만들 수 없습니다.")
+            }
+            return (original, compact)
+        }
+        try Task.checkCancellation()
+        if fm.fileExists(atPath: target.path) {
+            let existing = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard existing.isRegularFile == true, existing.isSymbolicLink != true else {
+                throw RecordingError.invalid("같은 이름의 다른 항목이 있어 축소본을 저장할 수 없습니다.")
+            }
+            guard Darwin.rename(stage.path, target.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } else {
+            try fm.moveItem(at: stage, to: target)
+        }
+        return sizes
     }
 
     static func validTitle(_ proposed: String) throws -> String {
@@ -234,11 +348,69 @@ actor RecordingStore {
 
     func cleanupBackups(now: Date = Date()) throws { try backups.removeExpired(now: now) }
 
+    private static func compactSources(for recording: SavedRecording) -> [URL] {
+        guard trackNames.contains(recording.audio.lastPathComponent) else { return [recording.audio] }
+        return trackNames.map { recording.folder.appendingPathComponent($0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private static func currentCompactBytes(at target: URL, sources: [URL], expectedDuration: Double?) async -> Int? {
+        guard let copy = try? target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
+              copy.isRegularFile == true, copy.isSymbolicLink != true, let bytes = copy.fileSize, bytes > 0,
+              let modified = copy.contentModificationDate else { return nil }
+        var original = 0
+        for source in sources {
+            guard let info = try? source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  let size = info.fileSize, let date = info.contentModificationDate, date <= modified else { return nil }
+            original += size
+        }
+        guard bytes < original, let seconds = try? await duration(target) else { return nil }
+        if let expectedDuration, abs(expectedDuration - seconds) > 0.1 { return nil }
+        return bytes
+    }
+
+    struct PlaybackMetadata {
+        let duration: Double
+        var canCreateCompactAudio = false
+        var currentCompactBytes: Int?
+    }
+
+    static func playbackMetadata(for recording: SavedRecording) async throws -> PlaybackMetadata {
+        let asset = AVURLAsset(url: recording.audio)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard !tracks.isEmpty else { throw RecordingError.invalid("오디오 트랙을 읽지 못했습니다.") }
+        let seconds = try await duration(of: asset)
+        let sources = compactSources(for: recording)
+        let target = recording.folder.appendingPathComponent(compactAudioName)
+        if let existing = await currentCompactBytes(at: target, sources: sources, expectedDuration: sources.count == 1 ? seconds : nil) {
+            return PlaybackMetadata(duration: seconds, currentCompactBytes: existing)
+        }
+        if await hasLargeAudio(tracks) { return PlaybackMetadata(duration: seconds, canCreateCompactAudio: true) }
+        for source in sources where source != recording.audio {
+            if let other = try? await AVURLAsset(url: source).loadTracks(withMediaType: .audio),
+               await hasLargeAudio(other) { return PlaybackMetadata(duration: seconds, canCreateCompactAudio: true) }
+        }
+        return PlaybackMetadata(duration: seconds)
+    }
+
+    private static func hasLargeAudio(_ tracks: [AVAssetTrack]) async -> Bool {
+        var bitRate: Float = 0
+        for track in tracks {
+            bitRate += (try? await track.load(.estimatedDataRate)) ?? 0
+        }
+        // AAC의 가변 비트레이트와 짧은 클립의 편차를 감안해 48 kbps보다 25% 큰 경우에만 제공한다.
+        return bitRate > Float(RecordingAudio.speechBitRate) * 1.25
+    }
+
     static func duration(_ url: URL) async throws -> Double {
         let asset = AVURLAsset(url: url)
         guard try await !asset.loadTracks(withMediaType: .audio).isEmpty else {
             throw RecordingError.invalid("오디오 트랙을 읽지 못했습니다.")
         }
+        return try await duration(of: asset)
+    }
+
+    private static func duration(of asset: AVURLAsset) async throws -> Double {
         let seconds = try await asset.load(.duration).seconds
         guard seconds.isFinite, seconds > 0 else { throw RecordingError.invalid("녹음 길이를 읽지 못했습니다.") }
         return seconds

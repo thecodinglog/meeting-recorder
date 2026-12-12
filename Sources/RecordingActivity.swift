@@ -19,9 +19,13 @@ final class RecordingActivity {
         self.end = end
     }
 
-    func update(isRecording: Bool, preventSleep: Bool) {
+    /// 녹음을 이어 가는 데는 시스템 잠자기 방지만 있으면 된다.
+    /// 화면은 `keepDisplayOn`일 때만 켜 둔다. 화면이 노트북 배터리를 가장 많이 쓰기 때문이다.
+    func update(isRecording: Bool, preventSleep: Bool, keepDisplayOn: Bool = true) {
         let next: ProcessInfo.ActivityOptions? = isRecording
-            ? (preventSleep ? [.userInitiated, .idleDisplaySleepDisabled] : .userInitiatedAllowingIdleSystemSleep)
+            ? (preventSleep
+                ? (keepDisplayOn ? [.userInitiated, .idleDisplaySleepDisabled] : .userInitiated)
+                : .userInitiatedAllowingIdleSystemSleep)
             : nil
         guard next != options else { return }
         // 설정 변경 중에도 녹음 활동이 끊기지 않도록 새 활동을 먼저 시작한다.

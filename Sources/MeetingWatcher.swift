@@ -24,7 +24,6 @@ protocol MeetingRecordingControl: AnyObject {
     var isRecording: Bool { get }
     var isStarting: Bool { get }
     var isSaving: Bool { get }
-    var isEditing: Bool { get }
     func start()
     func stop()
 }
@@ -235,7 +234,7 @@ final class MeetingWatcher: ObservableObject {
                 closePrompt()
                 if recorder?.isRecording == true || recorder?.isStarting == true { phoneAutoStarted = true }
                 if !phoneAutoStarted, let recorder,
-                   !recorder.isRecording, !recorder.isStarting, !recorder.isSaving, !recorder.isEditing {
+                   !recorder.isRecording, !recorder.isStarting, !recorder.isSaving {
                     // 이 통화에서 사용자가 수동 정지했다면 다시 자동 시작하지 않는다.
                     phoneAutoStarted = true
                     phoneOwnsRecording = true
@@ -276,7 +275,7 @@ final class MeetingWatcher: ObservableObject {
             closePrompt()
             return
         }
-        guard let recorder, !recorder.isRecording, !recorder.isStarting, !recorder.isSaving, !recorder.isEditing else { return }
+        guard let recorder, !recorder.isRecording, !recorder.isStarting, !recorder.isSaving else { return }
         showPrompt(.start, MeetingPromptView(
             kind: .start,
             title: "\(name) 회의가 시작된 것 같습니다",

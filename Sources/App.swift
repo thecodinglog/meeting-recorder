@@ -19,10 +19,7 @@ struct MeetingRecorderApp: App {
                 .background(MenuBarPanelSizer(controller: menuBarPanel))
         } label: {
             if recorder.isRecording {
-                Image(nsImage: StatusIcon.recording(
-                    time: recorder.elapsedText,
-                    microphone: recorder.recordingMicrophone ? recorder.micLevel : nil,
-                    system: recorder.systemLevel))
+                RecordingStatusLabel(meter: recorder.menuBarMeter, microphone: recorder.microphoneIncluded)
             } else if recorder.isSaving {
                 Image(systemName: "hourglass")
             } else if recorder.isTranscribing {
@@ -51,6 +48,55 @@ struct MeetingRecorderApp: App {
         }
         .defaultSize(width: 940, height: 700)
         .defaultLaunchBehavior(.suppressed)
+
+        Window("작업 큐", id: "transcriptions") {
+            TranscriptionQueueView(recorder: recorder)
+        }
+        .defaultSize(width: 800, height: 560)
+        .defaultLaunchBehavior(.suppressed)
+    }
+}
+
+/// 녹음 중 메뉴바 그림. 1초에 한 번, 앱 전체가 아니라 이 뷰만 다시 그린다.
+private struct RecordingStatusLabel: View {
+    @ObservedObject var meter: MenuBarMeter
+    let microphone: Bool
+
+    var body: some View {
+        Image(nsImage: StatusIcon.recording(
+            time: meter.value.elapsedText,
+            microphone: microphone ? meter.value.micLevel : nil,
+            system: meter.value.systemLevel))
+    }
+}
+
+/// 경과 시간·소리 크기를 그리는 부분만 감싼다. `live`가 false면 값을 관찰하지 않아,
+/// 닫힌 패널은 값이 바뀌어도 다시 계산하지 않는다.
+private struct MeterReader<Content: View>: View {
+    let meter: RecordingMeter
+    let live: Bool
+    let content: (String, Float, Float) -> Content
+
+    init(meter: RecordingMeter, live: Bool,
+         @ViewBuilder content: @escaping (_ elapsed: String, _ system: Float, _ mic: Float) -> Content) {
+        self.meter = meter
+        self.live = live
+        self.content = content
+    }
+
+    var body: some View {
+        if live {
+            Live(meter: meter, content: content)
+        } else {
+            content(meter.elapsedText, 0, 0)
+        }
+    }
+
+    private struct Live: View {
+        @ObservedObject var meter: RecordingMeter
+        let content: (String, Float, Float) -> Content
+
+        var body: some View { content(meter.elapsedText, meter.systemLevel, meter.micLevel) }
     }
 }
 
@@ -292,10 +338,12 @@ struct PanelView: View {
             // 시작·정지 버튼은 같은 자리에서 서로 녹아들듯 바뀐다.
             ZStack {
                 if recorder.isRecording {
-                    Button { recorder.stop() } label: {
-                        Label("녹음 정지", systemImage: "stop.fill")
+                    MeterReader(meter: recorder.meter, live: revealed) { _, system, _ in
+                        Button { recorder.stop() } label: {
+                            Label("녹음 정지", systemImage: "stop.fill")
+                        }
+                        .buttonStyle(GlowButtonStyle(gradient: Theme.record, glow: Theme.red, level: system))
                     }
-                    .buttonStyle(GlowButtonStyle(gradient: Theme.record, glow: Theme.red, level: recorder.systemLevel))
                     .keyboardShortcut("s")
                     .transition(.opacity)
                 } else {
@@ -303,7 +351,7 @@ struct PanelView: View {
                         Label("녹음 시작", systemImage: "record.circle")
                     }
                     .buttonStyle(GlowButtonStyle(gradient: Theme.brand, glow: Theme.blue))
-                    .disabled(recorder.isSaving || recorder.isStarting || recorder.isEditing)
+                    .disabled(recorder.isSaving || recorder.isStarting)
                     .keyboardShortcut("r")
                     .transition(.opacity)
                 }
@@ -311,22 +359,21 @@ struct PanelView: View {
             .reveal(revealed, index: 2)
 
             if recorder.isRecording {
-                LevelCard(system: recorder.systemLevel, microphone: recorder.recordingMicrophone ? recorder.micLevel : nil)
-                    .reveal(revealed, index: 3)
+                MeterReader(meter: recorder.meter, live: revealed) { _, system, mic in
+                    LevelCard(system: system, microphone: mic, microphoneIncluded: Binding(
+                        get: { recorder.microphoneIncluded }, set: recorder.setMicrophoneIncluded),
+                        canToggleMicrophone: recorder.recordingMicrophone)
+                }
+                .reveal(revealed, index: 3)
             }
 
-            if !recorder.isRecording {
-                RecordingPlayerCard(library: recorder.library,
-                                    unavailable: recorder.isStarting || recorder.isSaving,
-                                    editingUnavailable: recorder.isTranscribing || recorder.notes.isGenerating,
-                                    compact: true)
-            }
+            RecordingPlayerCard(library: recorder.library, recorder: recorder, compact: true)
 
             if recorder.isTranscribing {
                 NoteCard(tint: Theme.blue, progress: true,
                          text: recorder.transcribingCount > 1
-                             ? "음성 전사 중… \(recorder.transcribingCount - 1)개가 차례를 기다립니다."
-                             : "음성 전사 중… 녹음 길이의 1/5 정도 걸립니다.")
+                             ? "\(recorder.transcriptionQueue.current?.request.kind.title ?? "작업") 중… \(recorder.transcribingCount - 1)개 대기"
+                             : "\(recorder.transcriptionQueue.current?.request.kind.title ?? "작업") 중…")
                     .reveal(revealed, index: 4)
             }
 
@@ -368,7 +415,7 @@ struct PanelView: View {
                     .animation(.easeInOut(duration: 0.4), value: subtitle)
             }
             Spacer(minLength: 8)
-            StatusChip(recorder: recorder)
+            StatusChip(recorder: recorder, live: revealed)
         }
     }
 
@@ -376,19 +423,24 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 1) {
             // 녹음·음성 전사 중에도 메뉴 위치를 유지하고 사용할 수 없는 항목만 비활성화한다.
             if Transcriber.isAvailable {
-                let busy = recorder.notes.isGenerating || recorder.isTranscribing || recorder.isRecording || recorder.isStarting || recorder.isEditing
                 if let folder = recorder.lastFolderWithoutTranscript {
                     PanelButton(title: "최근 녹음으로 전사하기", systemImage: "text.badge.plus", tint: Theme.blue) {
-                        recorder.transcribe(folder)
+                        dismissMenuBarPanel()
+                        recorder.chooseTrackAndTranscribe([folder])
                     }
-                    .disabled(busy)
+                    .disabled(!recorder.canAddTranscriptions || recorder.transcriptionQueue.items.contains {
+                        $0.source == folder.resolvingSymlinksInPath().standardizedFileURL && $0.status.isPending
+                    })
                 }
                 PanelButton(title: "파일·폴더 골라서 전사하기…", systemImage: "doc.badge.plus") {
                     dismissMenuBarPanel()
-                    recorder.chooseAndTranscribe()
+                    if recorder.chooseAndTranscribe() { openAppWindow("transcriptions") }
                 }
-                .disabled(busy)
-                .help(busy ? "녹음과 음성 전사가 끝나면 쓸 수 있어요" : "")
+                .disabled(!recorder.canAddTranscriptions)
+                .help("여러 파일을 작업 큐에 추가합니다.")
+            }
+            PanelButton(title: "작업 큐", systemImage: "list.bullet.rectangle") {
+                openAppWindow("transcriptions")
             }
             if recorder.lastTranscript != nil {
                 PanelButton(title: "최근 전사 열기", systemImage: "doc.plaintext") {
@@ -432,7 +484,7 @@ struct PanelView: View {
         if recorder.isStarting { return "녹음을 준비하고 있어요" }
         if recorder.isRecording { return "회의를 담고 있어요" }
         if recorder.isSaving { return "녹음을 저장하고 있어요" }
-        if recorder.isTranscribing { return "음성을 전사하고 있어요" }
+        if recorder.isTranscribing { return "\(recorder.transcriptionQueue.current?.request.kind.title ?? "작업") 중" }
         if let app = watcher.activeApp { return "\(app) 회의 중이에요" }
         if detect, !MeetingWatcher.enabledAppNames.isEmpty { return "회의가 시작되면 알려 드릴게요" }
         return "녹음 시작을 누르면 바로 시작해요"
@@ -454,6 +506,8 @@ struct PanelView: View {
 /// 오른쪽 위 상태 칩. 녹음 중이면 빨간 점이 숨 쉬듯 깜빡인다.
 struct StatusChip: View {
     @ObservedObject var recorder: Recorder
+    /// 닫힌 패널에서는 false로 두어 경과 시간이 바뀔 때마다 다시 그리지 않게 한다.
+    var live = true
     @State private var breathing = false
 
     var body: some View {
@@ -464,10 +518,13 @@ struct StatusChip: View {
                 .scaleEffect(recorder.isRecording && breathing ? 0.7 : 1)
                 .opacity(recorder.isRecording && breathing ? 0.4 : 1)
                 .animation(recorder.isRecording ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default, value: breathing)
-            Text(text)
-                .font(.caption.weight(.medium).monospacedDigit())
-                .contentTransition(.numericText(countsDown: false))
-                .animation(.snappy(duration: 0.3), value: text)
+            MeterReader(meter: recorder.meter, live: live) { elapsed, _, _ in
+                let label = chipText(elapsed: elapsed)
+                Text(label)
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .contentTransition(.numericText(countsDown: false))
+                    .animation(.snappy(duration: 0.3), value: label)
+            }
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
@@ -477,8 +534,8 @@ struct StatusChip: View {
         .onAppear { breathing = true }
     }
 
-    private var text: String {
-        if recorder.isRecording { return recorder.elapsedText }
+    private func chipText(elapsed: String) -> String {
+        if recorder.isRecording { return elapsed }
         if recorder.isSaving { return "저장 중" }
         return "대기"
     }
@@ -531,14 +588,23 @@ struct DetectRow: View {
 /// 녹음 중 소리 막대 카드
 struct LevelCard: View {
     let system: Float
-    let microphone: Float?
+    let microphone: Float
+    @Binding var microphoneIncluded: Bool
+    let canToggleMicrophone: Bool
 
     var body: some View {
         VStack(spacing: 10) {
             LevelRow(title: "회의 소리", systemImage: "speaker.wave.2.fill", level: system)
-            // 마이크를 안 쓸 때도 입력 상태를 같은 자리에서 보여 준다.
-            LevelRow(title: "내 마이크", systemImage: microphone == nil ? "mic.slash.fill" : "mic.fill",
-                     level: microphone ?? 0, muted: microphone == nil)
+            HStack(spacing: 8) {
+                LevelRow(title: "내 마이크", systemImage: microphoneIncluded ? "mic.fill" : "mic.slash.fill",
+                         level: microphoneIncluded ? microphone : 0, muted: !microphoneIncluded)
+                Toggle("내 마이크 녹음", isOn: $microphoneIncluded)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .disabled(!canToggleMicrophone)
+                    .help(canToggleMicrophone ? "이번 녹음에 내 마이크 포함" : "마이크를 제외하고 시작한 녹음입니다.")
+            }
         }
         .padding(12)
         .card()

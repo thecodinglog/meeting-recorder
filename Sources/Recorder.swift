@@ -4,22 +4,50 @@ import Combine
 import OSLog
 import UniformTypeIdentifiers
 
+/// 녹음 중 자주 바뀌는 값(경과 시간·소리 크기).
+/// Recorder가 직접 발행하면 값이 바뀔 때마다 앱 전체 장면과 닫힌 창까지 다시 계산된다(녹음 중 CPU의 대부분).
+/// 이 값을 실제로 그리는 뷰만 따로 관찰하도록 분리한다.
+@MainActor
+final class RecordingMeter: ObservableObject {
+    @Published fileprivate(set) var elapsedText = "00:00"
+    @Published fileprivate(set) var systemLevel: Float = 0
+    @Published fileprivate(set) var micLevel: Float = 0
+}
+
+/// 메뉴바 아이콘에 그릴 값. 아이콘은 한 번 바꿀 때마다 화면·Space마다 다시 그려져 비싸므로
+/// (실측: 초당 네댓 번 바꾸면 녹음 중 메인 스레드 활동의 3분의 2), 경과 시간이 바뀌는 1초에 한 번만 갱신한다.
+/// 녹음이 정상적으로 되고 있다는 것만 보여 주면 되므로 막대는 그 1초 동안 가장 컸던 소리를 나타낸다.
+@MainActor
+final class MenuBarMeter: ObservableObject {
+    struct Value: Equatable {
+        var elapsedText = "00:00"
+        var systemLevel: Float = 0
+        var micLevel: Float = 0
+    }
+    @Published fileprivate(set) var value = Value()
+}
+
 /// 메뉴바 상태와 녹음 시작·정지 흐름을 관리한다.
 @MainActor
 final class Recorder: ObservableObject, MeetingRecordingControl {
     @Published private(set) var isRecording = false
     @Published private(set) var isStarting = false
     @Published private(set) var isSaving = false
-    @Published private(set) var elapsedText = "00:00"
     @Published private(set) var message: String?
     @Published private(set) var needsPermission = false
     @Published private(set) var lastRecording: URL?
     @Published private(set) var recordingMicrophone = false
-    @Published private(set) var systemLevel: Float = 0
-    @Published private(set) var micLevel: Float = 0
-    @Published private(set) var transcribingCount = 0
+    @Published private(set) var microphoneMuted = false
+    var microphoneIncluded: Bool { recordingMicrophone && !microphoneMuted }
     @Published private(set) var lastTranscript: URL?
-    @Published private(set) var transcribingSource: URL?
+    /// 경과 시간·소리 크기는 meter가 발행한다. 화면에 계속 갱신해 보여 줄 뷰는 meter를 관찰한다.
+    let meter = RecordingMeter()
+    /// 메뉴바 아이콘 전용 값. 1초에 한 번만 바뀐다.
+    let menuBarMeter = MenuBarMeter()
+    /// 현재 값만 읽는다. 바뀌어도 Recorder를 관찰하는 뷰는 다시 그려지지 않는다.
+    var elapsedText: String { meter.elapsedText }
+    var systemLevel: Float { meter.systemLevel }
+    var micLevel: Float { meter.micLevel }
     @Published private(set) var transcriptionError: String?
     @Published private(set) var transcriptionDiagnostics: URL?
     @Published var includeMicrophone = UserDefaults.standard.object(forKey: "includeMicrophone") as? Bool ?? true {
@@ -29,30 +57,47 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     @Published var autoTranscribe = UserDefaults.standard.bool(forKey: "autoTranscribe") {
         didSet { UserDefaults.standard.set(autoTranscribe, forKey: "autoTranscribe") }
     }
+    @Published var autoTranscriptionTrack = TranscriptionTrack(rawValue: UserDefaults.standard.string(forKey: "transcription.autoTrack") ?? "") ?? .full {
+        didSet { UserDefaults.standard.set(autoTranscriptionTrack.rawValue, forKey: "transcription.autoTrack") }
+    }
     @Published var preventSleepWhileRecording = UserDefaults.standard.object(forKey: "preventSleepWhileRecording") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(preventSleepWhileRecording, forKey: "preventSleepWhileRecording")
-            recordingActivity.update(isRecording: isRecording, preventSleep: preventSleepWhileRecording)
+            recordingActivity.update(isRecording: isRecording, preventSleep: preventSleepWhileRecording,
+                                     keepDisplayOn: keepDisplayOnWhileRecording)
+        }
+    }
+    // 기본은 꺼짐. 화면이 꺼져도 잠자기만 막으면 녹음은 이어지고, 화면을 켜 두면 배터리를 더 쓴다.
+    @Published var keepDisplayOnWhileRecording = UserDefaults.standard.bool(forKey: "keepDisplayOnWhileRecording") {
+        didSet {
+            UserDefaults.standard.set(keepDisplayOnWhileRecording, forKey: "keepDisplayOnWhileRecording")
+            recordingActivity.update(isRecording: isRecording, preventSleep: preventSleepWhileRecording,
+                                     keepDisplayOn: keepDisplayOnWhileRecording)
         }
     }
 
-    var isTranscribing: Bool { transcribingCount > 0 }
-    var isEditing: Bool { library.isBusy }
-    private var libraryUpdates: AnyCancellable?
+    let transcriptionQueue: TranscriptionQueue
+    private var transcriptionUpdates: AnyCancellable?
+    var transcribingCount: Int { transcriptionQueue.pendingCount }
+    var transcribingSource: URL? { transcriptionQueue.current?.source }
+    var isTranscribing: Bool { transcribingCount > 0 || transcriptionQueue.isProcessing }
+    var canAddTranscriptions: Bool {
+        !recovering && !quitAfterSave
+    }
+    private var libraryUpdates = Set<AnyCancellable>()
 
     /// 점검용(--snapshot): 실제 녹음 없이 '녹음 중' 화면만 보여 준다.
     func previewRecordingState() {
-        guard LaunchMode.isCheck else { return }
         isRecording = true
         recordingMicrophone = true
-        elapsedText = "27:14"
-        systemLevel = 0.58
-        micLevel = 0.31
+        meter.elapsedText = "27:14"
+        meter.systemLevel = 0.58
+        meter.micLevel = 0.31
+        menuBarMeter.value = .init(elapsedText: "27:14", systemLevel: 0.58, micLevel: 0.31)
     }
 
     let watcher = MeetingWatcher()
     let notes = MeetingNotesModel()
-    private var notesUpdates: AnyCancellable?
     let library: RecordingLibrary
     let storage: RecordingStorage
     @Published private(set) var storageMessage: String?
@@ -65,22 +110,55 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     private let recordingActivity = RecordingActivity()
     private var rawSystemLevel: Float = 0
     private var rawMicLevel: Float = 0
-    private var quitAfterSave = false
+    // 메뉴바 아이콘을 마지막으로 갱신한 뒤의 최대 소리 크기
+    private var iconSystemPeak: Float = 0
+    private var iconMicPeak: Float = 0
+    @Published private var recovering = false
+    @Published private var quitAfterSave = false
     private var isStopping = false
     private var stopAfterStart = false
-    // 회의록 작업은 한 번에 하나만 돈다. whisper-cli(8스레드·1.6GB 모델)와 python(torch)을 여러 개 띄우지 않는다.
-    private var transcribeChain: Task<Void, Never>?
 
     var baseFolder: URL { storage.folder }
 
-    init(baseFolder: URL? = nil) {
+    init(baseFolder: URL? = nil, queue: TranscriptionQueue? = nil, monitorMeetings: Bool = true) {
+        transcriptionQueue = queue ?? TranscriptionQueue()
         storage = RecordingStorage(overrideFolder: baseFolder ?? LifecycleCheck.outputFolder?.appendingPathComponent("recordings", isDirectory: true))
         library = RecordingLibrary(baseFolder: storage.folder, folders: storage.folders, automaticMaintenance: !LaunchMode.isCheck)
-        libraryUpdates = library.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
-        notesUpdates = notes.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        library.$isBusy.dropFirst().sink { [weak self] busy in
+            self?.objectWillChange.send()
+            if !busy, self?.quitAfterSave == true { Task { self?.finishQuitIfReady() } }
+        }.store(in: &libraryUpdates)
+        library.$selected.map { $0?.folder }.removeDuplicates().dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &libraryUpdates)
         storageUpdates = storage.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        transcriptionUpdates = transcriptionQueue.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        library.canModifyRecording = { [weak self] folder in
+            guard let self else { return false }
+            return !self.recovering && !self.hasPendingWork(in: folder)
+        }
+        transcriptionQueue.canReadFolder = { [weak self] folder in self?.canProcess(folder) == true }
+        transcriptionQueue.onFinish = { [weak self] item in
+            guard let self else { return }
+            if let output = item.output {
+                let folder = output.deletingLastPathComponent()
+                if item.request.kind == .transcription { self.lastTranscript = output }
+                await self.library.refreshDocument(at: output)
+                if self.library.selected?.folder == folder {
+                    if item.request.kind == .minutes { self.notes.refreshMinutes(in: folder) }
+                    else { self.notes.load(self.library.selected) }
+                }
+            } else if let error = item.error {
+                self.transcriptionDiagnostics = item.diagnostics
+                let description = "\(item.request.kind.title) 실패 · \(item.source.lastPathComponent): \(error)"
+                self.transcriptionError = description
+                self.message = description
+                audioLog.error("\(description, privacy: .public)")
+            }
+        }
+        transcriptionQueue.onDrain = { [weak self] in self?.finishQuitIfReady() }
         library.onChange = { [weak self] original, updated in
             guard let self else { return }
+            if self.notes.folder == original.folder { self.notes.load(updated) }
             if self.lastRecording?.deletingLastPathComponent() == original.folder { self.lastRecording = updated.audio }
             if let transcript = self.lastTranscript, transcript.deletingLastPathComponent() == original.folder,
                !FileManager.default.fileExists(atPath: transcript.path) { self.lastTranscript = nil }
@@ -98,12 +176,13 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         }
         // 점검용: --transcribe <녹음 폴더> 로 실행하면 그 폴더의 회의록만 만들고 종료한다.
         if let i = args.firstIndex(of: "--transcribe"), args.count > i + 1 {
-            quitAfterSave = true
             transcribe(URL(fileURLWithPath: args[i + 1], isDirectory: true))
+            quitAfterSave = true
         }
-        if !LaunchMode.isCheck || LaunchMode.isLifecycleCheck { watcher.attach(self) }
+        if monitorMeetings, !LaunchMode.isCheck || LaunchMode.isLifecycleCheck { watcher.attach(self) }
         LifecycleCheck.runIfRequested(self)
         if !LaunchMode.isCheck {
+            recovering = true
             isSaving = true
             Task {
                 let recovered = await RecordingRecovery.recover(in: storage.folders)
@@ -117,46 +196,103 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
                     notices.append("일부 녹음을 복구하지 못했습니다. 원본을 보관하고 다음 실행에서 다시 시도합니다.\n" + recovered.errors.joined(separator: "\n"))
                 }
                 if !notices.isEmpty { message = notices.joined(separator: "\n") }
+                recovering = false
                 isSaving = false
-                if quitAfterSave, !isTranscribing { NSApp.terminate(nil) }
+                finishQuitIfReady()
             }
         }
     }
 
-    /// 녹음 폴더면 나/상대방으로, 음성·영상 파일이면 화자1·2…로 회의록을 만든다.
+    /// 녹음 폴더의 전체 파일이나 직접 고른 음성·영상에서 전사를 만든다.
     /// 여러 개를 요청하면 앞 작업이 끝난 뒤 차례로 진행한다.
-    func transcribe(_ url: URL, maxRemoteSpeakers: Int? = nil, maxMicrophoneSpeakers: Int? = nil) {
-        guard !library.isBusy, !notes.isGenerating else { message = "편집·회의록 작성이 끝난 뒤 전사하세요."; return }
-        let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-        transcribingCount += 1
-        transcriptionError = nil
-        transcriptionDiagnostics = nil
-        message = nil
-        let previous = transcribeChain
-        // 대기열에서 실행되기 전에 설정을 바꿔도 요청 당시의 모델로 처리한다.
-        let speakerEngine = SpeakerEngine.selected()
-        let splitMicrophone = UserDefaults.standard.bool(forKey: "transcription.splitMicrophone")
-        transcribeChain = Task {
-            await previous?.value
-            transcribingSource = url
-            do {
-                lastTranscript = isFolder
-                    ? try await Transcriber.transcribe(folder: url, maxRemoteSpeakers: maxRemoteSpeakers,
-                                                       speakerEngine: speakerEngine, splitMicrophone: splitMicrophone,
-                                                       maxMicrophoneSpeakers: maxMicrophoneSpeakers)
-                    : try await Transcriber.transcribe(file: url, speakerEngine: speakerEngine)
-                library.refreshTranscripts(completed: lastTranscript)
-                notes.load(library.selected)
-            } catch {
-                transcriptionDiagnostics = (error as? TranscriptionDiagnostics.Failure)?.diagnostics
-                transcriptionError = "전사 실패: \(error.localizedDescription)"
-                message = "전사 실패: \(error.localizedDescription)"
-                audioLog.error("전사 실패: \(error.localizedDescription, privacy: .public)")
-            }
-            transcribingSource = nil
-            transcribingCount -= 1
-            if quitAfterSave, !isRecording, !isSaving, !isTranscribing { NSApp.terminate(nil) }
+    func transcribe(_ url: URL, track: TranscriptionTrack = .full, maxSpeakers: Int? = nil) {
+        transcribe([url], track: track, maxSpeakers: maxSpeakers)
+    }
+
+    func transcribe(_ urls: [URL], track: TranscriptionTrack = .full, maxSpeakers: Int? = nil) {
+        guard canAddTranscriptions, prepareQueue() else { return }
+        enqueueTranscriptions(urls, track: track, maxSpeakers: maxSpeakers)
+    }
+
+    private func canProcess(_ source: URL) -> Bool {
+        let path = source.resolvingSymlinksInPath().standardizedFileURL.path
+        func belongs(to folder: URL?) -> Bool {
+            guard let folder else { return false }
+            return path == folder.path || path.hasPrefix(folder.path + "/")
         }
+        return !recovering && !belongs(to: library.activeRecordingFolder) &&
+            !(library.isBusy && belongs(to: library.selected?.folder))
+    }
+
+    func hasPendingWork(in folder: URL) -> Bool {
+        let path = folder.path
+        if transcriptionQueue.processingFolder?.path == path { return true }
+        return transcriptionQueue.items.contains { item in
+            item.status.isPending && (item.source.path == path || item.source.path.hasPrefix(path + "/"))
+        }
+    }
+
+    private func transcriptionRequest(_ url: URL, track: TranscriptionTrack, maxSpeakers: Int?) -> TranscriptionQueue.Request {
+        .init(source: url, track: track, speakerEngine: SpeakerEngine.selected(), maxSpeakers: maxSpeakers,
+              libraryFolder: LaunchMode.isCheck ? nil : baseFolder, managedFolders: storage.folders)
+    }
+
+    private func prepareQueue() -> Bool {
+        if !LaunchMode.isCheck {
+            do { try storage.prepareForRecording() }
+            catch { message = error.localizedDescription; return false }
+        }
+        if !isTranscribing {
+            transcriptionError = nil
+            transcriptionDiagnostics = nil
+        }
+        return true
+    }
+
+    private func enqueueTranscriptions(_ urls: [URL], track: TranscriptionTrack, maxSpeakers: Int?) {
+        let available = urls.filter(canProcess)
+        let added = transcriptionQueue.enqueue(available.map { transcriptionRequest($0, track: track, maxSpeakers: maxSpeakers) })
+        if available.count != urls.count {
+            message = "녹음·저장 또는 편집 중인 파일을 제외했습니다."
+        } else if added == 0 {
+            message = "선택한 항목은 이미 작업 큐에 있습니다."
+        }
+    }
+
+    func generateMinutes(_ recordings: [SavedRecording], track: TranscriptionTrack = .full, maxSpeakers: Int? = nil) {
+        guard canAddTranscriptions, !recordings.isEmpty else { return }
+        if recordings.contains(where: { $0.folder == notes.folder }) {
+            do { try notes.persistProfileChanges() }
+            catch { message = "화자 정보 저장 실패: \(error.localizedDescription)"; return }
+        }
+        var requests: [TranscriptionQueue.Request] = []
+        var skipped = 0
+        let waiting = Set(transcriptionQueue.items.filter { $0.status.isPending && $0.request.kind == .minutes }.map(\.source))
+        for recording in recordings where !waiting.contains(recording.folder) {
+            guard canProcess(recording.folder) else { skipped += 1; continue }
+            if recording.transcriptOutdated || MeetingDocuments.transcriptURL(in: recording.folder) == nil {
+                requests.append(transcriptionRequest(recording.folder, track: track, maxSpeakers: maxSpeakers))
+            }
+            let minutes = MeetingMinutesRequest(title: recording.title, provider: notes.provider,
+                model: notes.model, extraRequest: notes.extraRequest)
+            requests.append(.init(source: recording.folder, minutes: minutes))
+        }
+        let added = transcriptionQueue.enqueue(requests)
+        if skipped > 0 { message = "녹음·저장 또는 편집 중인 파일을 제외했습니다." }
+        else if added == 0 { message = "선택한 항목은 이미 작업 큐에 있습니다." }
+    }
+
+    func retryTranscription(_ id: UUID) {
+        guard canAddTranscriptions,
+              let item = transcriptionQueue.items.first(where: { $0.id == id }),
+              canProcess(item.source), transcriptionQueue.canRetry(item) else { return }
+        let description = item.error.map { "\(item.request.kind.title) 실패 · \(item.source.lastPathComponent): \($0)" }
+        if transcriptionError == description {
+            transcriptionError = nil
+            transcriptionDiagnostics = nil
+        }
+        if message == description { message = nil }
+        transcriptionQueue.retry(id)
     }
 
     func openLastTranscript() {
@@ -170,24 +306,47 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     /// 녹음 폴더나 음성·영상 파일을 골라 회의록을 만든다. 이미 있으면 새로 만든다.
-    func chooseAndTranscribe() {
+    @discardableResult
+    func chooseAndTranscribe() -> Bool {
+        guard canAddTranscriptions else { return false }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = Transcriber.fileExtensions.compactMap { UTType(filenameExtension: $0) }
         panel.directoryURL = baseFolder
-        panel.message = "전사할 녹음 폴더나 음성·영상 파일을 고르세요. 여러 개를 고를 수 있습니다."
-        panel.prompt = "전사 시작"
+        panel.message = "파일·녹음 폴더를 여러 개 선택하세요. 오디오를 앱 저장 폴더에 보관하고 차례로 전사한 뒤 회의록을 작성할 수 있습니다."
+        panel.prompt = "큐에 추가"
         NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls { transcribe(url) }
+        guard panel.runModal() == .OK, canAddTranscriptions else { return false }
+        return chooseTrackAndTranscribe(panel.urls)
+    }
+
+    @discardableResult
+    func chooseTrackAndTranscribe(_ urls: [URL]) -> Bool {
+        let folders = urls.map { transcriptionRequest($0, track: .full, maxSpeakers: nil) }
+            .filter(\.isFolder).map(\.source)
+        let choices = TranscriptionTrack.availableTracks(in: folders)
+        var track = TranscriptionTrack.full
+        if choices.count > 1 {
+            let alert = NSAlert()
+            alert.messageText = "전사할 트랙 선택"
+            alert.informativeText = "선택한 녹음 폴더에 적용합니다. 개별 파일은 선택한 파일의 소리를 전사합니다."
+            let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 180, height: 26))
+            picker.addItems(withTitles: choices.map(\.rawValue))
+            picker.setAccessibilityLabel("전사할 트랙")
+            alert.accessoryView = picker
+            alert.addButton(withTitle: "전사 시작")
+            alert.addButton(withTitle: "취소")
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
+            track = choices[picker.indexOfSelectedItem]
+        }
+        transcribe(urls, track: track)
+        return true
     }
 
     func start() {
-        guard !library.isBusy else { message = "편집 저장이 끝난 뒤 녹음을 시작하세요."; return }
-        guard !isStarting, !isRecording, !isSaving else { return }
-        library.pause()
+        guard !quitAfterSave, !isStarting, !isRecording, !isSaving else { return }
         isStarting = true
         stopAfterStart = false
         message = nil
@@ -196,8 +355,18 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             await startCapture()
             isStarting = false
             if stopAfterStart, isRecording { stop() }
-            if quitAfterSave, !isRecording, !isSaving, !isTranscribing { NSApp.terminate(nil) }
+            finishQuitIfReady()
         }
+    }
+
+    func setMicrophoneIncluded(_ included: Bool) {
+        guard isRecording, !isStopping, recordingMicrophone, included != microphoneIncluded else { return }
+        sink?.setMicrophoneMuted(!included)
+        microphoneMuted = !included
+        rawMicLevel = 0
+        iconMicPeak = 0
+        meter.micLevel = 0
+        menuBarMeter.value.micLevel = 0
     }
 
     func stop() {
@@ -214,29 +383,18 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     func quit() {
-        if notes.isGenerating {
-            notes.cancel()
-            Task {
-                while notes.isGenerating { try? await Task.sleep(for: .milliseconds(100)) }
-                quit()
-            }
-            return
-        }
+        quitAfterSave = true
         if isStarting || isRecording {
-            quitAfterSave = true
             stop()
         } else if isSaving || isTranscribing || library.isBusy {
-            quitAfterSave = true
-            message = "저장·편집과 전사가 끝나면 종료합니다."
-            if library.isBusy {
-                Task {
-                    while library.isBusy { try? await Task.sleep(for: .milliseconds(200)) }
-                    if !isStarting, !isRecording, !isSaving, !isTranscribing { NSApp.terminate(nil) }
-                }
-            }
+            message = "저장·편집과 작업 큐 처리가 끝나면 종료합니다."
         } else {
             NSApp.terminate(nil)
         }
+    }
+
+    private func finishQuitIfReady() {
+        if quitAfterSave, !isStarting, !isRecording, !isSaving, !isTranscribing, !library.isBusy { NSApp.terminate(nil) }
     }
 
     func openFolder() {
@@ -244,7 +402,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         catch { message = error.localizedDescription }
     }
 
-    var canChangeStorage: Bool { !isStarting && !isRecording && !isSaving && !isTranscribing && !library.isBusy && !notes.isGenerating }
+    var canChangeStorage: Bool { !isStarting && !isRecording && !isSaving && !isTranscribing && !library.isBusy && !quitAfterSave }
 
     func chooseStorageFolder() async {
         guard canChangeStorage else { return }
@@ -289,7 +447,9 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
         do {
             let folder = baseFolder.appendingPathComponent(Self.timestamp(), isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                .resolvingSymlinksInPath().standardizedFileURL
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            library.activeRecordingFolder = folder
 
             let sink = AudioSink(folder: folder)
             sink.onStop = { [weak self, weak sink] error in
@@ -310,6 +470,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             self.sink = sink
             beginRecordingState(withMicrophone: withMic)
         } catch {
+            library.activeRecordingFolder = nil
             fail("녹음을 시작하지 못했습니다: \(error.localizedDescription)", permission: true)
         }
     }
@@ -357,40 +518,58 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             audioLog.error("녹음 저장 결과: \(self.message ?? "", privacy: .public)")
         }
         audioLog.info("녹음 저장 완료: 트랙 \(tracks.count, privacy: .public)개")
-        isSaving = false
+        library.activeRecordingFolder = nil
 
         if !tracks.isEmpty {
-            if !LaunchMode.isCheck { await library.refresh(select: sink.folder) }
+            if !LaunchMode.isCheck {
+                let keepSelection = library.isBrowsingRecordings || library.isPlaying || library.isBusy
+                await library.refresh(select: keepSelection ? nil : sink.folder)
+            }
             // 자체 테스트는 회의록까지 확인하도록 항상 작성한다.
-            if !LaunchMode.isLifecycleCheck, autoTranscribe || LaunchMode.isSelfTest { transcribe(sink.folder) }
+            if !LaunchMode.isLifecycleCheck, autoTranscribe || LaunchMode.isSelfTest, prepareQueue() {
+                enqueueTranscriptions([sink.folder], track: autoTranscriptionTrack, maxSpeakers: nil)
+            }
         }
-        if quitAfterSave, !isTranscribing { NSApp.terminate(nil) }
+        isSaving = false
+        finishQuitIfReady()
     }
 
     private func beginRecordingState(withMicrophone: Bool) {
         isRecording = true
         recordingMicrophone = withMicrophone
         startDate = Date()
-        elapsedText = "00:00"
-        recordingActivity.update(isRecording: true, preventSleep: preventSleepWhileRecording)
+        meter.elapsedText = "00:00"
+        menuBarMeter.value = .init()
+        iconSystemPeak = 0
+        iconMicPeak = 0
+        recordingActivity.update(isRecording: true, preventSleep: preventSleepWhileRecording,
+                                 keepDisplayOn: keepDisplayOnWhileRecording)
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        // 막대 갱신은 정확히 0.2초일 필요가 없다. 시스템이 다른 깨어남과 묶어 처리하게 둔다.
+        timer.tolerance = 0.05
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
     private func endRecordingState() {
         isRecording = false
+        recordingMicrophone = false
+        microphoneMuted = false
         timer?.invalidate()
         timer = nil
         startDate = nil
         stopAfterStart = false
-        recordingActivity.update(isRecording: false, preventSleep: preventSleepWhileRecording)
-        systemLevel = 0
-        micLevel = 0
+        recordingActivity.update(isRecording: false, preventSleep: preventSleepWhileRecording,
+                                 keepDisplayOn: keepDisplayOnWhileRecording)
+        meter.systemLevel = 0
+        meter.micLevel = 0
         rawSystemLevel = 0
         rawMicLevel = 0
+        menuBarMeter.value = .init()
+        iconSystemPeak = 0
+        iconMicPeak = 0
     }
 
     /// 반복 점검에서 캡처 객체가 실제로 해제됐는지 약한 참조로 확인한다.
@@ -408,18 +587,30 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         let seconds = Int(Date().timeIntervalSince(startDate))
         let h = seconds / 3600, m = (seconds % 3600) / 60, s = seconds % 60
         let text = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
-        if text != elapsedText { elapsedText = text }
+        let secondChanged = text != meter.elapsedText
+        if secondChanged { meter.elapsedText = text }
 
         // 소리가 끊겨도 막대가 바로 떨어지지 않게 천천히 줄인다.
         if let levels = sink?.takeLevels() {
             rawSystemLevel = max(levels.system, rawSystemLevel * 0.6)
             rawMicLevel = max(levels.microphone, rawMicLevel * 0.6)
-            // 메뉴바 아이콘은 바뀔 때마다 화면(모니터·Space)마다 다시 그려져 녹음 중 CPU의 절반을 썼다.
-            // 막대를 8단계로 나눠 눈에 보이는 단계가 바뀔 때만 갱신한다.
+            // 패널의 막대는 8단계로 나눠 눈에 보이는 단계가 바뀔 때만 갱신한다.
             let system = (rawSystemLevel * 8).rounded() / 8
             let mic = (rawMicLevel * 8).rounded() / 8
-            if system != systemLevel { systemLevel = system }
-            if mic != micLevel { micLevel = mic }
+            if system != meter.systemLevel { meter.systemLevel = system }
+            if mic != meter.micLevel { meter.micLevel = mic }
+            iconSystemPeak = max(iconSystemPeak, levels.system)
+            iconMicPeak = max(iconMicPeak, levels.microphone)
+        }
+
+        // 메뉴바 아이콘은 초가 바뀔 때만, 그 사이 가장 컸던 소리로 한 번에 갱신한다.
+        if secondChanged {
+            menuBarMeter.value = .init(
+                elapsedText: text,
+                systemLevel: (iconSystemPeak * 8).rounded() / 8,
+                micLevel: (iconMicPeak * 8).rounded() / 8)
+            iconSystemPeak = 0
+            iconMicPeak = 0
         }
     }
 

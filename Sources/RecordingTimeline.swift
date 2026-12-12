@@ -3,7 +3,6 @@ import SwiftUI
 struct RecordingEditor: View {
     @ObservedObject var library: RecordingLibrary
     @Binding var editing: Bool
-    let unavailable: Bool
     let editingUnavailable: Bool
     let apply: () -> Void
 
@@ -15,8 +14,14 @@ struct RecordingEditor: View {
                 Spacer()
                 if library.isBusy || library.isLoading { ProgressView().controlSize(.small) }
                 if !editing {
+                    if library.canCreateCompactAudio {
+                        Button("용량 줄이기", systemImage: "arrow.down.right.and.arrow.up.left") {
+                            Task { await library.createCompactAudio() }
+                        }
+                        .disabled(editingUnavailable || library.isBusy)
+                    }
                     Button { enterEditing() } label: { Label("편집", systemImage: "scissors") }
-                        .disabled(unavailable || editingUnavailable || library.isBusy || library.duration <= 0)
+                        .disabled(editingUnavailable || library.isBusy || library.duration <= 0)
                 }
             }
             HStack(spacing: 8) {
@@ -28,17 +33,17 @@ struct RecordingEditor: View {
                     .buttonStyle(.plain).foregroundStyle(Theme.blue).help("파일 이름 변경")
                     .disabled(library.name == library.selected?.title)
             }
-            .disabled(unavailable || editingUnavailable || editing || library.isBusy)
+            .disabled(editingUnavailable || editing || library.isBusy)
             if let selected = library.selected {
                 Text(selected.createdAt.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: "ko_KR"))))
                     .font(.caption).foregroundStyle(.secondary)
             }
 
             RecordingTimeline(library: library, editing: editing)
-                .disabled(unavailable || library.isBusy || library.duration <= 0)
+                .disabled(library.isBusy || library.duration <= 0)
 
             HStack(spacing: 24) {
-                Text(RecordingLibrary.time(library.position))
+                PlaybackPositionView(clock: library.clock) { Text(RecordingLibrary.time($0)) }
                     .font(.system(.callout, design: .monospaced)).foregroundStyle(Theme.blue)
                 Spacer()
                 Button { jump(-5) } label: { Image(systemName: "gobackward.5").font(.title2) }
@@ -54,7 +59,7 @@ struct RecordingEditor: View {
                 Text(RecordingLibrary.time(library.duration))
                     .font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
             }
-            .disabled(unavailable || library.isBusy || library.duration <= 0)
+            .disabled(library.isBusy || library.duration <= 0)
 
             if editing {
                 VStack(spacing: 12) {
@@ -74,7 +79,7 @@ struct RecordingEditor: View {
                             .buttonStyle(.borderedProminent).tint(Theme.blue).disabled(!library.canTrim)
                     }
                 }
-                .disabled(unavailable || editingUnavailable || library.isBusy)
+                .disabled(editingUnavailable || library.isBusy)
             } else {
                 Text("파형을 클릭·드래그해 재생 위치를 이동하세요. ‘편집’을 누르면 좌우 자르기 핸들이 나타납니다.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -141,7 +146,6 @@ struct RecordingTimeline: View {
             let duration = max(library.duration, 0.01)
             let startX = 14 + CGFloat(library.trimStart / duration) * usable
             let endX = 14 + CGFloat(library.trimEnd / duration) * usable
-            let cursor = 14 + CGFloat(library.position / duration) * usable
             ZStack(alignment: .topLeading) {
                 Canvas { context, size in
                     context.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 6),
@@ -178,10 +182,15 @@ struct RecordingTimeline: View {
                 }.onEnded { _ in library.scrubbingChanged(false); seeking = false })
                 .accessibilityLabel(handles ? "편집 구간 안의 재생 위치" : "녹음 파형과 재생 위치")
 
-                Rectangle().fill(Theme.blue).frame(width: 2, height: height)
-                    .offset(x: min(max(cursor - 1, 0), width - 2)).allowsHitTesting(false)
-                Circle().fill(Theme.blue).frame(width: 6, height: 6)
-                    .offset(x: min(max(cursor - 3, 0), width - 6), y: -2).allowsHitTesting(false)
+                PlaybackPositionView(clock: library.clock) { position in
+                    let cursor = 14 + CGFloat(position / duration) * usable
+                    ZStack(alignment: .topLeading) {
+                        Rectangle().fill(Theme.blue).frame(width: 2, height: height)
+                            .offset(x: min(max(cursor - 1, 0), width - 2))
+                        Circle().fill(Theme.blue).frame(width: 6, height: 6)
+                            .offset(x: min(max(cursor - 3, 0), width - 6), y: -2)
+                    }.allowsHitTesting(false)
+                }
                 if handles {
                     handle(start: true, width: width).position(x: startX - 7, y: height / 2)
                     handle(start: false, width: width).position(x: endX + 7, y: height / 2)

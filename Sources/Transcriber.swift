@@ -1,8 +1,7 @@
 import AVFoundation
 import OSLog
 
-/// 녹음 폴더의 트랙을 whisper-cli로 따로 전사해 화자별 전사.txt를 만든다.
-/// 마이크 트랙은 "나", 시스템 트랙은 "상대방"으로 적는다.
+/// 선택한 오디오를 whisper-cli로 전사하고 목소리로 화자를 구분한다.
 enum Transcriber {
     private static let paths = TranscriptionPaths()
     static let whisperPath = paths.whisperPath
@@ -10,7 +9,7 @@ enum Transcriber {
     static let modelPath = modelsFolder.appendingPathComponent("ggml-large-v3-turbo.bin").path
     static let vadModelPath = modelsFolder.appendingPathComponent("ggml-silero-v5.1.2.bin").path
 
-    // 상대방 화자 분리: 앱 전용 가상환경과 로컬 ECAPA 모델을 쓴다.
+    // 화자 분리: 앱 전용 가상환경과 로컬 ECAPA 모델을 쓴다.
     static let pythonPath = paths.pythonPath
     static let speakerModelPath = modelsFolder.appendingPathComponent("speaker-ecapa-voxceleb/embedding_model.ckpt").path
     static let diarizeScript = Bundle.main.url(forResource: "diarize", withExtension: "py")?.path ?? ""
@@ -38,7 +37,6 @@ enum Transcriber {
         return min(max(count, 1), 8)
     }()
     private static let offsetsName = ".tracks.json"
-    private static let speakers = [("마이크.m4a", "나"), ("시스템.m4a", "상대방")]
 
     struct Segment: Codable, Equatable {
         var start: Double
@@ -50,13 +48,11 @@ enum Transcriber {
     enum Failure: LocalizedError {
         case missing(String)
         case whisper(String)
-        case noAudio(String)
 
         var errorDescription: String? {
             switch self {
             case .missing(let path): "필요한 파일이 없습니다: \(path)"
             case .whisper(let detail): "whisper-cli 실행 실패: \(detail)"
-            case .noAudio(let name): "소리를 읽을 수 없는 파일입니다: \(name)"
             }
         }
     }
@@ -78,7 +74,7 @@ enum Transcriber {
             && [speakerModelPath, diarizeScript].allSatisfy { FileManager.default.fileExists(atPath: $0) }
     }
 
-    /// 트랙별 시작 시각 차이(초)를 남겨 두어, 나중에 폴더만으로도 다시 전사할 수 있게 한다.
+    /// 트랙별 시작 시각 차이(초)를 남겨 두어, 트랙 자르기와 전체 파일 복구에 사용한다.
     static func saveOffsets(_ tracks: [Track], in folder: URL) {
         guard let origin = tracks.map(\.startTime).min() else { return }
         var offsets: [String: Double] = [:]
@@ -90,57 +86,21 @@ enum Transcriber {
         }
     }
 
-    static func transcribe(folder: URL, maxRemoteSpeakers: Int? = nil,
-                           speakerEngine: SpeakerEngine = .ecapa, splitMicrophone: Bool = false,
-                           maxMicrophoneSpeakers: Int? = nil) async throws -> URL {
-        return try await TranscriptionDiagnostics.run(source: folder) { diagnostic in
-            for path in [whisperPath, modelPath] where !FileManager.default.fileExists(atPath: path) {
-                throw Failure.missing(path)
-            }
-            let offsets = (try? Data(contentsOf: folder.appendingPathComponent(offsetsName)))
-                .flatMap { try? JSONDecoder().decode([String: Double].self, from: $0) } ?? [:]
-
-            let work = diagnostic.work
-
-            var segments: [Segment] = []
-            for (file, speaker) in speakers {
-                let audio = folder.appendingPathComponent(file)
-                guard let size = try? audio.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else { continue }
-                let wav = work.appendingPathComponent("\(speaker).wav")
-                diagnostic.stage = "음성 변환 (\(file))"
-                try convertToWav(audio, wav)
-                let offset = offsets[file] ?? 0
-                let displayName = speakerName(forTrack: speaker, splitMicrophone: splitMicrophone)
-                var found = try await runWhisper(wav, speaker: displayName, diagnostic: diagnostic)
-                if shouldSplitTrack(speaker, splitMicrophone: splitMicrophone), found.count > 1, canUse(speakerEngine) {
-                    found = await splitSpeakers(found, wav: wav, name: displayName, diagnostic: diagnostic,
-                                                maxSpeakers: speaker == "상대방" ? maxRemoteSpeakers : maxMicrophoneSpeakers,
-                                                engine: speakerEngine)
-                }
-                for var segment in found {
-                    segment.start += offset
-                    segment.end += offset
-                    segments.append(segment)
-                }
-            }
-
-            let lines = merge(removeEcho(segments))
-            let document = TranscriptDocument(title: folder.lastPathComponent, segments: lines, warnings: diagnostic.warnings,
-                                               speakerEngine: canUse(speakerEngine) ? speakerEngine.title : "화자 구분 없음",
-                                               microphoneSeparation: splitMicrophone)
-            let output = folder.appendingPathComponent(transcriptName)
-            diagnostic.stage = "전사 저장"
-            try JSONEncoder().encode(document).write(to: folder.appendingPathComponent(MeetingDocuments.dataName), options: .atomic)
-            try document.text().write(to: output, atomically: true, encoding: .utf8)
-            audioLog.info("전사 완료: 발화 \(lines.count, privacy: .public)개")
-            return output
+    static func transcribe(folder: URL, track: TranscriptionTrack = .full,
+                           speakerEngine: SpeakerEngine = .ecapa, maxSpeakers: Int? = nil) async throws -> URL {
+        guard let recording = try? RecordingStore.recording(in: folder) else {
+            throw RecordingError.invalid("녹음 파일이 있는 개별 녹음 폴더를 선택하세요.")
+        }
+        return try await recording.withTranscriptionAudio(track) { audio, offset in
+            try await transcribe(file: audio, speakerEngine: speakerEngine, maxSpeakers: maxSpeakers,
+                                 recording: recording, track: track, offset: offset)
         }
     }
 
-    /// 직접 고른 음성·영상 파일을 전사해 같은 폴더에 "<파일 이름> 전사.txt"를 만든다.
-    /// 목소리가 한 트랙에 섞여 있으므로 나/상대방 대신 목소리로 나눈 "화자1, 화자2…"로 적는다.
-    static func transcribe(file: URL, speakerEngine: SpeakerEngine = .ecapa) async throws -> URL {
-        return try await TranscriptionDiagnostics.run(source: file) { diagnostic in
+    /// 직접 고른 파일은 파일 이름으로, 녹음 폴더는 녹음 제목으로 전사를 저장한다.
+    static func transcribe(file: URL, speakerEngine: SpeakerEngine = .ecapa, maxSpeakers: Int? = nil,
+                           recording: SavedRecording? = nil, track: TranscriptionTrack = .full, offset: Double = 0) async throws -> URL {
+        try await TranscriptionDiagnostics.run(source: recording?.folder ?? file) { diagnostic in
             for path in [whisperPath, modelPath] where !FileManager.default.fileExists(atPath: path) {
                 throw Failure.missing(path)
             }
@@ -148,13 +108,28 @@ enum Transcriber {
 
             let wav = work.appendingPathComponent("화자.wav")
             diagnostic.stage = "음성 추출 (\(file.lastPathComponent))"
-            try await extractWav(file, wav)
+            try await RecordingAudio.writeMono(file, to: wav, sampleRate: 16_000)
             var segments = try await runWhisper(wav, speaker: "화자", diagnostic: diagnostic)
             if canUse(speakerEngine), segments.count > 1 {
-                segments = await splitSpeakers(segments, wav: wav, name: "화자", diagnostic: diagnostic, engine: speakerEngine)
+                segments = await splitSpeakers(segments, wav: wav, name: "화자", diagnostic: diagnostic,
+                                               maxSpeakers: maxSpeakers, engine: speakerEngine)
             }
 
             let lines = merge(segments)
+            if let recording {
+                let document = TranscriptDocument(title: recording.title, segments: lines, warnings: diagnostic.warnings,
+                                                  speakerEngine: canUse(speakerEngine) ? speakerEngine.title : "화자 구분 없음",
+                                                  track: track)
+                diagnostic.stage = "전사 저장"
+                let transcript = try MeetingDocuments.saveTranscript(document, in: recording.folder, offset: offset)
+                if recording.transcriptOutdated {
+                    let infoURL = recording.folder.appendingPathComponent(RecordingInfo.fileName)
+                    var info = try JSONDecoder().decode(RecordingInfo.self, from: Data(contentsOf: infoURL))
+                    info.transcriptOutdated = false
+                    try JSONEncoder().encode(info).write(to: infoURL, options: .atomic)
+                }
+                return transcript
+            }
             let legend = lines.contains { $0.speaker != "화자" }
                 ? "화자 번호는 목소리로 나눠 먼저 말한 순서대로 붙임(틀릴 수 있음)"
                 : "화자 구분 없음"
@@ -169,103 +144,7 @@ enum Transcriber {
         }
     }
 
-    /// 영상 파일까지 읽을 수 있도록 AVAssetReader로 소리만 16kHz 모노 WAV로 뽑는다.
-    private static func extractWav(_ input: URL, _ output: URL) async throws {
-        let asset = AVURLAsset(url: input)
-        let tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
-        guard !tracks.isEmpty else { throw Failure.noAudio(input.lastPathComponent) }
-
-        let reader = try AVAssetReader(asset: asset)
-        let readerOutput = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 16_000,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false,
-        ])
-        reader.add(readerOutput)
-        guard reader.startReading() else { throw reader.error ?? Failure.noAudio(input.lastPathComponent) }
-
-        var pcm = Data()
-        while let buffer = readerOutput.copyNextSampleBuffer() {
-            if let bytes = try? buffer.dataBuffer?.dataBytes() { pcm.append(bytes) }
-        }
-        guard reader.status == .completed, !pcm.isEmpty else {
-            throw reader.error ?? Failure.noAudio(input.lastPathComponent)
-        }
-        try (wavHeader(dataSize: pcm.count) + pcm).write(to: output)
-    }
-
-    private static func wavHeader(dataSize: Int) -> Data {
-        var header = Data()
-        func append32(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { header.append(contentsOf: $0) } }
-        func append16(_ value: UInt16) { withUnsafeBytes(of: value.littleEndian) { header.append(contentsOf: $0) } }
-        header.append(contentsOf: Array("RIFF".utf8))
-        append32(UInt32(36 + dataSize))
-        header.append(contentsOf: Array("WAVEfmt ".utf8))
-        append32(16)      // fmt 크기
-        append16(1)       // PCM
-        append16(1)       // 모노
-        append32(16_000)  // 샘플레이트
-        append32(32_000)  // 초당 바이트
-        append16(2)       // 프레임당 바이트
-        append16(16)      // 비트
-        header.append(contentsOf: Array("data".utf8))
-        append32(UInt32(dataSize))
-        return header
-    }
-
     // MARK: - whisper
-
-    /// whisper.cpp가 읽을 수 있도록 16kHz 모노 WAV로 바꾼다.
-    static func convertToWav(_ input: URL, _ output: URL) throws {
-        let source = try AVAudioFile(forReading: input)
-        let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
-        let destination = try AVAudioFile(
-            forWriting: output, settings: target.settings, commonFormat: .pcmFormatInt16, interleaved: true)
-        guard let converter = AVAudioConverter(from: source.processingFormat, to: target),
-              let inBuffer = AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: 32_768)
-        else { throw Failure.missing(input.lastPathComponent) }
-        converter.downmix = true
-
-        var finished = false
-        while true {
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 16_384) else { break }
-            var error: NSError?
-            var inputError: Error?
-            let status = converter.convert(to: outBuffer, error: &error) { _, inputStatus in
-                // AVAudioFile은 EOF에서 빈 버퍼 대신 eofErr 또는 nilError를 던질 수 있다.
-                // 파일 끝을 읽기 전에 확인하고 마지막 버퍼도 남은 프레임만 요청한다.
-                let remaining = source.length - source.framePosition
-                if remaining <= 0 { finished = true }
-                if !finished {
-                    do {
-                        try source.read(into: inBuffer,
-                                        frameCount: AVAudioFrameCount(min(remaining, AVAudioFramePosition(inBuffer.frameCapacity))))
-                    }
-                    catch {
-                        inputError = error
-                        inputStatus.pointee = .noDataNow
-                        return nil
-                    }
-                    finished = inBuffer.frameLength == 0
-                }
-                if finished {
-                    inputStatus.pointee = .endOfStream
-                    return nil
-                }
-                inputStatus.pointee = .haveData
-                return inBuffer
-            }
-            if let inputError { throw inputError }
-            if let error { throw error }
-            if status == .error { throw Failure.noAudio(input.lastPathComponent) }
-            if outBuffer.frameLength > 0 { try destination.write(from: outBuffer) }
-            if status == .endOfStream { break }
-        }
-    }
 
     private static func runWhisper(_ wav: URL, speaker: String, diagnostic: TranscriptionDiagnostics) async throws -> [Segment] {
         let work = diagnostic.work
@@ -338,15 +217,7 @@ enum Transcriber {
 
     // MARK: - 화자 분리
 
-    static func shouldSplitTrack(_ name: String, splitMicrophone: Bool) -> Bool {
-        name != "나" || splitMicrophone
-    }
-
-    static func speakerName(forTrack name: String, splitMicrophone: Bool) -> String {
-        name == "나" && splitMicrophone ? "현장 화자" : name
-    }
-
-    /// diarize.py로 조각을 목소리별로 묶어 "상대방1", "상대방2"…(파일은 "화자1"…)로 바꾼다.
+    /// 조각을 목소리별로 묶어 "화자1", "화자2"…로 바꾼다.
     /// 불확실한 결과는 새 인물로 늘리지 않고 미확인으로 남긴다.
     private static func splitSpeakers(_ segments: [Segment], wav: URL, name: String,
                                       diagnostic: TranscriptionDiagnostics, maxSpeakers: Int? = nil,
@@ -400,29 +271,6 @@ enum Transcriber {
     }
 
     // MARK: - 정리
-
-    /// 스피커폰 소리가 마이크로 다시 들어와 같은 말이 "나"로도 적힌 경우를 지운다.
-    static func removeEcho(_ segments: [Segment]) -> [Segment] {
-        let others = segments.filter { $0.speaker.hasPrefix("상대방") }
-        return segments.filter { segment in
-            guard segment.speaker.hasPrefix("나") || segment.speaker.hasPrefix("현장 화자") else { return true }
-            return !others.contains { other in
-                other.start < segment.end + 1 && segment.start < other.end + 1 && similar(segment.text, other.text)
-            }
-        }
-    }
-
-    private static func similar(_ a: String, _ b: String) -> Bool {
-        let x = bigrams(a), y = bigrams(b)
-        guard !x.isEmpty, !y.isEmpty else { return false }
-        return Double(x.intersection(y).count) / Double(min(x.count, y.count)) >= 0.6
-    }
-
-    private static func bigrams(_ text: String) -> Set<String> {
-        let chars = Array(text.filter { !$0.isWhitespace && !$0.isPunctuation })
-        guard chars.count >= 2 else { return [] }
-        return Set((0..<chars.count - 1).map { String(chars[$0...$0 + 1]) })
-    }
 
     /// 시간순으로 놓고, 같은 사람이 이어서 말한 조각은 한 줄로 붙인다.
     private static func merge(_ segments: [Segment]) -> [Segment] {

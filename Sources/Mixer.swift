@@ -20,10 +20,64 @@ enum Mixer {
             )
         }
 
-        guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetAppleM4A) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
+        let audioTracks = composition.tracks
+        guard !audioTracks.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+
+        // 음악용 프리셋(AppleM4A)은 말소리를 약 250kbps 스테레오로 저장해 녹음 용량의 대부분을 차지했다.
+        // 트랙과 같은 24kHz 모노 48kbps로 저장한다.
+        let reader = try AVAssetReader(asset: composition)
+        let mixed = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: RecordingAudio.speechSampleRate,
+            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
+        ])
+        mixed.alwaysCopiesSampleData = false
+        guard reader.canAdd(mixed) else { throw CocoaError(.fileReadCorruptFile) }
+        reader.add(mixed)
+
         try? FileManager.default.removeItem(at: output)
-        try await export.export(to: output, as: .m4a)
+        do {
+            let writer = try AVAssetWriter(outputURL: output, fileType: .m4a)
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: RecordingAudio.speechSampleRate,
+                AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: RecordingAudio.speechBitRate,
+            ])
+            input.expectsMediaDataInRealTime = false
+            guard writer.canAdd(input) else { throw CocoaError(.fileWriteUnknown) }
+            writer.add(input)
+            guard reader.startReading() else { throw reader.error ?? CocoaError(.fileReadCorruptFile) }
+            guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+            writer.startSession(atSourceTime: .zero)
+
+            // 읽기·인코딩은 전용 큐에서 돌린다. Swift 동시성 스레드를 붙잡고 돌리면
+            // 여러 변환이 겹칠 때 스레드가 모자라 서로 멈춘다.
+            let queue = DispatchQueue(label: "MeetingRecorder.mixer", qos: .utility)
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                input.requestMediaDataWhenReady(on: queue) {
+                    while input.isReadyForMoreMediaData {
+                        let appended = autoreleasepool {
+                            guard let sample = mixed.copyNextSampleBuffer() else { return false }
+                            return input.append(sample)
+                        }
+                        guard appended else {
+                            input.markAsFinished()
+                            done.resume()
+                            return
+                        }
+                    }
+                }
+            }
+            guard reader.status == .completed else {
+                reader.cancelReading()
+                writer.cancelWriting()
+                throw reader.error ?? writer.error ?? CocoaError(.fileWriteUnknown)
+            }
+            await writer.finishWriting()
+            guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        } catch {
+            // 쓰다 만 합본을 완성된 녹음으로 보지 않도록 지운다.
+            try? FileManager.default.removeItem(at: output)
+            throw error
+        }
     }
 }

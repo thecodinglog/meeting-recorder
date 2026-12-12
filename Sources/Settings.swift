@@ -68,9 +68,18 @@ struct SettingsView: View {
                                    : "whisper-cli와 전사 모델을 설치하면 사용할 수 있습니다.",
                                isOn: $recorder.autoTranscribe)
                     .disabled(!Transcriber.isAvailable)
-                SettingsToggle("녹음 중 화면 꺼짐·잠자기 방지", systemImage: "display",
+                if recorder.autoTranscribe {
+                    Picker("자동 전사 트랙", selection: $recorder.autoTranscriptionTrack) {
+                        ForEach(TranscriptionTrack.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                }
+                SettingsToggle("녹음 중 잠자기 방지", systemImage: "moon.zzz.fill",
                                detail: "녹음 중에만 자동 잠자기를 막습니다. 기본 켜짐. 변경은 즉시 반영되며, 덮개 닫기나 직접 선택한 잠자기는 막지 않습니다.",
                                isOn: $recorder.preventSleepWhileRecording)
+                SettingsToggle("녹음 중 화면 켜 두기", systemImage: "display",
+                               detail: "녹음 중 화면이 자동으로 꺼지지 않게 합니다. 기본 꺼짐. 화면을 켜 두면 배터리를 더 씁니다.",
+                               isOn: $recorder.keepDisplayOnWhileRecording)
+                    .disabled(!recorder.preventSleepWhileRecording)
             }
 
             Section("전화 자동 녹음") {

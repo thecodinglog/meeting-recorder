@@ -130,38 +130,36 @@ struct MeetingNotesTests {
         try transcript.write(to: root.appendingPathComponent(MeetingDocuments.transcriptName), atomically: true, encoding: .utf8)
         let item = SavedRecording(folder: root, title: "테스트", audio: root.appendingPathComponent("전체.m4a"),
                                   createdAt: Date(), mainOffset: 0, transcriptOutdated: false)
-        let success = MeetingNotesModel { document, profiles, _, _, _, progress in
+        let notes = MeetingNotesModel()
+        notes.load(item)
+        notes.profiles[0].name = "민수"; notes.profiles[0].role = "개발"
+        try notes.persistProfileChanges()
+        let request = MeetingMinutesRequest(title: item.title, provider: .codex, model: "", extraRequest: "")
+        let url = try await request.run(in: root, progress: { _ in }) { document, profiles, _, _, _, progress in
             #expect(document.segments.count == 1)
             #expect(profiles[0].name == "민수")
             #expect(profiles[0].role == "개발")
             await progress("작성 중")
             return "# 회의록\n민수(개발): 금요일까지 수정"
         }
-        success.load(item)
-        success.profiles[0].name = "민수"; success.profiles[0].role = "개발"
-        var completed = false
-        success.generate { completed = true }
-        while success.isGenerating { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(completed)
-        #expect(success.isCurrent)
-        let url = root.appendingPathComponent(MeetingDocuments.minutesName)
+        notes.refreshMinutes(in: root)
+        #expect(notes.isCurrent)
+        #expect(url == root.appendingPathComponent(MeetingDocuments.minutesName))
         let original = try Data(contentsOf: url)
-        let failed = MeetingNotesModel { _, _, _, _, _, _ in throw RecordingError.invalid("테스트 연결 오류") }
-        failed.load(item)
-        #expect(failed.profiles[0].name == "민수")
-        failed.generate { Issue.record("실패한 작업이 완료 처리됨") }
-        while failed.isGenerating { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(failed.error?.contains("테스트 연결 오류") == true)
-        #expect(try Data(contentsOf: url) == original)
-        let cancelled = MeetingNotesModel { _, _, _, _, _, _ in
-            try await Task.sleep(for: .seconds(5))
-            return "덮어쓰면 안 됨"
+        await #expect(throws: (any Error).self) {
+            try await request.run(in: root, progress: { _ in }) { _, _, _, _, _, _ in
+                throw RecordingError.invalid("테스트 연결 오류")
+            }
         }
-        cancelled.load(item)
-        cancelled.generate { Issue.record("취소한 작업이 완료 처리됨") }
-        cancelled.cancel()
-        while cancelled.isGenerating { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(cancelled.message?.contains("취소") == true)
+        #expect(try Data(contentsOf: url) == original)
+        let job = Task {
+            try await request.run(in: root, progress: { _ in }) { _, _, _, _, _, _ in
+                try await Task.sleep(for: .seconds(5))
+                return "덮어쓰면 안 됨"
+            }
+        }
+        job.cancel()
+        await #expect(throws: CancellationError.self) { try await job.value }
         #expect(try Data(contentsOf: url) == original)
     }
 

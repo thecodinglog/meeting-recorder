@@ -28,57 +28,34 @@ struct MeetingWorkflowView: View {
     @ObservedObject var recorder: Recorder
     @ObservedObject var library: RecordingLibrary
     let recording: SavedRecording
-    let unavailable: Bool
-    @State private var enteringCustomModel = false
-    @State private var maxRemoteSpeakers = 0
-    @State private var maxMicrophoneSpeakers = 0
-    @AppStorage("transcription.speakerEngine") private var speakerEngine = SpeakerEngine.ecapa.rawValue
-    @AppStorage("transcription.splitMicrophone") private var splitMicrophone = false
-    private var selectedEngine: SpeakerEngine { SpeakerEngine(rawValue: speakerEngine) ?? .ecapa }
-    private var busy: Bool { unavailable || recorder.isTranscribing || library.isBusy || notes.isGenerating }
+    @State private var maxSpeakers = 0
+    @State private var track = TranscriptionTrack.full
+    private var busy: Bool { !recorder.canAddTranscriptions || library.isBusy }
+    private var pending: Bool { recorder.hasPendingWork(in: recording.folder) }
+    private func isQueued(_ kind: TranscriptionQueue.Kind) -> Bool {
+        recorder.transcriptionQueue.items.contains {
+            $0.source == recording.folder && $0.request.kind == kind && $0.status.isPending
+        }
+    }
+    private var generating: Bool {
+        let current = recorder.transcriptionQueue.current
+        return current?.source == recording.folder && current?.request.kind == .minutes
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
                 Label("1. 음성 전사", systemImage: "waveform").font(.headline)
-                Text("녹음을 글로 옮기고 목소리별로 나눕니다. 전사는 이 Mac에서 처리합니다.")
+                Text("선택한 트랙을 이 Mac에서 전사합니다. 다시 전사하면 이 녹음의 전사 문서를 갱신합니다.")
                     .font(.caption).foregroundStyle(.secondary)
-                if Transcriber.canSplitSpeakers {
-                    Picker("화자 구분 방식", selection: $speakerEngine) {
-                        ForEach(SpeakerEngine.allCases) { engine in
-                            Text(engine.title).tag(engine.rawValue).disabled(!Transcriber.canUse(engine))
-                        }
-                    }.pickerStyle(.menu).disabled(busy)
-                    if !Transcriber.canUse(selectedEngine) {
-                        Text("선택한 화자 구분 도구가 설치되어 있지 않습니다. 설치된 방식을 선택하세요.")
-                            .font(.caption).foregroundStyle(.orange)
-                    }
-                    Picker("상대방 수 상한", selection: $maxRemoteSpeakers) {
-                        Text(selectedEngine == .community1 ? "자동" : "자동 (최대 10명)").tag(0)
-                        ForEach(1...20, id: \.self) { Text("\($0)명").tag($0) }
-                    }.pickerStyle(.menu).disabled(busy)
-                    Text("내 마이크를 제외한 상대방 수입니다. 전체 4~5명이면 3~4명을 선택하세요. 불확실한 발화는 미확인으로 남깁니다.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("마이크 화자 구분 (대면 회의)", isOn: $splitMicrophone).disabled(busy)
-                    if splitMicrophone {
-                        Picker("마이크 화자 수 상한", selection: $maxMicrophoneSpeakers) {
-                            Text(selectedEngine == .community1 ? "자동" : "자동 (최대 10명)").tag(0)
-                            ForEach(1...20, id: \.self) { Text("\($0)명").tag($0) }
-                        }.pickerStyle(.menu).disabled(busy)
-                    }
-                    Text(splitMicrophone
-                         ? "참석자를 ‘현장 화자1, 2…’로 구분합니다. 마이크 화자 수에는 본인도 포함하세요."
-                         : "마이크 화자 구분이 꺼져 있어 마이크 발화 전체를 ‘나’로 표시합니다. 대면 회의라면 켜세요.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text("설정 변경은 ‘다시 전사’부터 적용됩니다.").font(.caption).foregroundStyle(.secondary)
-                }
+                TranscriptionTrackPicker(selection: $track, folders: [recording.folder])
+                SpeakerOptions(maxSpeakers: $maxSpeakers)
                 HStack {
                     Button(notes.document == nil ? "전사 시작" : "다시 전사") {
-                        recorder.transcribe(recording.folder, maxRemoteSpeakers: maxRemoteSpeakers == 0 ? nil : maxRemoteSpeakers,
-                                            maxMicrophoneSpeakers: maxMicrophoneSpeakers == 0 ? nil : maxMicrophoneSpeakers)
+                        recorder.transcribe(recording.folder, track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
                     }
-                        .disabled(busy || !Transcriber.isAvailable)
-                    if let transcript = MeetingDocuments.transcriptURL(in: recording.folder) {
+                        .disabled(busy || isQueued(.transcription) || !Transcriber.isAvailable)
+                    if let transcript = library.transcriptByFolder[recording.folder] {
                         Button("전사 열기") { NSWorkspace.shared.open(transcript) }
                     }
                     if !Transcriber.isAvailable { Text("전사 도구 설치가 필요합니다.").font(.caption).foregroundStyle(.secondary) }
@@ -88,7 +65,7 @@ struct MeetingWorkflowView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Label("2. 회의록 작성", systemImage: "doc.text").font(.headline)
                 if let document = notes.document {
-                    Text("현재 결과 · \(document.speakerEngine ?? "이전 전사 · 사용 모델 미기록")")
+                    Text("현재 결과 · \(document.track.map { $0.rawValue + " · " } ?? "")\(document.speakerEngine ?? "이전 전사 · 사용 모델 미기록")")
                         .font(.caption).foregroundStyle(.secondary)
                     if document.microphoneSeparation == false {
                         Text("이 결과는 마이크 화자 구분을 끄고 작성했습니다. ‘나’ 한 명 표시는 자동 인원 추정 결과가 아닙니다.")
@@ -108,20 +85,22 @@ struct MeetingWorkflowView: View {
                                     }
                                         .buttonStyle(DocumentButtonStyle()).help(active ? "화자 재생 정지" : "이 화자 발화 듣기 (최대 8초)")
                                         .accessibilityLabel("\(profile.id) \(active ? "재생 정지" : "발화 듣기")")
-                                        .disabled(unavailable || library.isLoading)
+                                        .disabled(library.isLoading)
                                 }
                                 Text(profile.id).font(.subheadline.bold()).frame(minWidth: 55, alignment: .leading)
-                                TextField("이름", text: $profile.name).accessibilityLabel("\(profile.id) 이름")
-                                TextField("역할 · 예: 진행, 개발", text: $profile.role).accessibilityLabel("\(profile.id) 역할")
+                                TextField("이름", text: $profile.name).accessibilityLabel("\(profile.id) 이름").disabled(pending)
+                                TextField("역할 · 예: 진행, 개발", text: $profile.role).accessibilityLabel("\(profile.id) 역할").disabled(pending)
                             }.textFieldStyle(.roundedBorder)
                             if active, let playback = library.speakerSample {
-                                HStack {
-                                    Label(library.isPreparingSample ? "\(profile.id) 재생 준비 중" : "\(profile.id) 재생 중", systemImage: "waveform")
-                                    Text("\(RecordingLibrary.time(library.position)) / \(RecordingLibrary.time(playback.end))")
-                                        .monospacedDigit()
-                                }.font(.caption.bold()).foregroundStyle(Theme.blue)
-                                ProgressView(value: min(max(library.position - playback.start, 0), playback.end - playback.start),
-                                             total: playback.end - playback.start).tint(Theme.blue)
+                                PlaybackPositionView(clock: library.clock) { position in
+                                    HStack {
+                                        Label(library.isPreparingSample ? "\(profile.id) 재생 준비 중" : "\(profile.id) 재생 중", systemImage: "waveform")
+                                        Text("\(RecordingLibrary.time(position)) / \(RecordingLibrary.time(playback.end))")
+                                            .monospacedDigit()
+                                    }.font(.caption.bold()).foregroundStyle(Theme.blue)
+                                    ProgressView(value: min(max(position - playback.start, 0), playback.end - playback.start),
+                                                 total: playback.end - playback.start).tint(Theme.blue)
+                                }
                             }
                             if let sample {
                                 Text("\(RecordingLibrary.time(sample.start))  \(sample.text)")
@@ -129,65 +108,26 @@ struct MeetingWorkflowView: View {
                             }
                         }.padding(8)
                             .background(RoundedRectangle(cornerRadius: 8).fill(active ? Theme.blue.opacity(0.1) : Color.clear))
-                    }.disabled(notes.isGenerating || recorder.isTranscribing)
-                    Button("화자 정보 저장") { notes.saveProfiles() }.disabled(busy)
+                    }
+                    Button("화자 정보 저장") { notes.saveProfiles() }.disabled(busy || pending)
                     if !document.warnings.isEmpty {
                         Text(document.warnings.joined(separator: "\n")).font(.caption).foregroundStyle(.orange)
                     }
                 } else {
-                    Text("전사가 완료되면 화자 이름·역할을 입력하고 회의록을 만들 수 있습니다.")
+                    Text("회의록 작성을 선택하면 이 녹음을 먼저 전사합니다.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                HStack {
-                    Picker("작성할 AI", selection: $notes.provider) {
-                        ForEach(MeetingLLMProvider.allCases) { Text($0.title).tag($0) }
-                    }.pickerStyle(.segmented).frame(maxWidth: 260)
-                    Button { Task { await notes.refreshAccounts() } } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(DocumentButtonStyle()).help("설치와 로그인 상태 다시 확인")
-                        .accessibilityLabel("AI 연결 다시 확인").disabled(notes.checking)
-                    if notes.checking { ProgressView().controlSize(.small) }
-                }.disabled(notes.isGenerating)
-                ForEach(notes.statuses) { status in
-                    Label("\(status.provider.title) · \(status.detail)", systemImage: status.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
-                        .font(.caption).foregroundStyle(status.ready ? Color.secondary : Color.orange)
-                }
-                Picker("모델", selection: Binding(get: {
-                    if enteringCustomModel { return "__custom__" }
-                    return notes.model.isEmpty || notes.models.contains(where: { $0.id == notes.model }) ? notes.model : "__custom__"
-                }, set: { value in
-                    enteringCustomModel = value == "__custom__"
-                    if !enteringCustomModel {
-                        if notes.provider == .codex { notes.codexModel = value } else { notes.claudeModel = value }
-                    }
-                })) {
-                    Text("기본 모델 (자동)").tag("")
-                    ForEach(notes.models) { Text($0.title).tag($0.id) }
-                    Divider()
-                    Text("직접 입력…").tag("__custom__")
-                }.pickerStyle(.menu).disabled(notes.isGenerating)
-                    .accessibilityLabel("회의록 작성 모델 선택")
-                if enteringCustomModel || (!notes.model.isEmpty && !notes.models.contains(where: { $0.id == notes.model })) {
-                    TextField("모델 이름", text: notes.provider == .codex ? $notes.codexModel : $notes.claudeModel)
-                        .textFieldStyle(.roundedBorder).disabled(notes.isGenerating)
-                        .accessibilityLabel("사용자 지정 회의록 모델")
-                }
-                if notes.provider == .codex, let error = notes.modelListError {
-                    Text(error).font(.caption).foregroundStyle(.secondary)
-                }
-                TextField("추가 요청 · 예: 일정과 담당자 중심으로 정리", text: $notes.extraRequest, axis: .vertical)
-                    .textFieldStyle(.roundedBorder).lineLimit(1...3).disabled(notes.isGenerating)
-                Text("설치된 Codex·Claude의 기존 구독 로그인을 사용합니다. 회의록 작성 시 전사와 화자 정보가 선택한 AI로 전달됩니다.")
-                    .font(.caption).foregroundStyle(.secondary)
+                MeetingGenerationSettings(notes: notes)
                 HStack {
                     Button(notes.minutesURL == nil ? "회의록 작성" : "회의록 다시 작성") {
-                        notes.generate { library.refreshTranscripts() }
+                        recorder.generateMinutes([recording], track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
                     }.buttonStyle(.borderedProminent)
-                        .disabled(busy || notes.document?.segments.isEmpty != false || notes.selectedStatus?.ready != true)
+                        .disabled(busy || isQueued(.minutes) || notes.selectedStatus?.ready != true || (notes.document == nil && !Transcriber.isAvailable))
                     if let url = notes.minutesURL { Button("회의록 열기") { NSWorkspace.shared.open(url) } }
-                    if notes.isGenerating { Button("취소") { notes.cancel() } }
+                    if generating { Button("취소") { recorder.transcriptionQueue.cancelCurrentMinutes() } }
                 }
-                if notes.isGenerating {
-                    ProgressView(notes.progress).progressViewStyle(.linear)
+                if generating {
+                    ProgressView(recorder.transcriptionQueue.progress).progressViewStyle(.linear)
                 } else if notes.minutesURL != nil, !notes.isCurrent {
                     Text("전사 또는 화자 정보가 바뀌었습니다. 최신 정보로 회의록을 다시 작성하세요.")
                         .font(.caption).foregroundStyle(.orange)
@@ -196,7 +136,130 @@ struct MeetingWorkflowView: View {
                 if let message = notes.message { Text(message).font(.caption).foregroundStyle(.secondary) }
             }
         }.padding(20).card()
-            .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
-            .onChange(of: recording.folder) { _, _ in maxRemoteSpeakers = 0; maxMicrophoneSpeakers = 0 }
+            .onChange(of: recording.folder) { _, _ in maxSpeakers = 0 }
+    }
+}
+
+private struct TranscriptionTrackPicker: View {
+    @Binding var selection: TranscriptionTrack
+    let folders: [URL]
+
+    var body: some View {
+        let choices = TranscriptionTrack.availableTracks(in: folders)
+        Picker("전사할 트랙", selection: $selection) {
+            ForEach(choices, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .frame(maxWidth: 350)
+        .onChange(of: choices, initial: true) { _, available in
+            if !available.contains(selection) { selection = .full }
+        }
+    }
+}
+
+private struct SpeakerOptions: View {
+    @Binding var maxSpeakers: Int
+    @AppStorage("transcription.speakerEngine") private var speakerEngine = SpeakerEngine.ecapa.rawValue
+    private var selectedEngine: SpeakerEngine { SpeakerEngine(rawValue: speakerEngine) ?? .ecapa }
+
+    var body: some View {
+        if Transcriber.canSplitSpeakers {
+            Picker("화자 구분 방식", selection: $speakerEngine) {
+                ForEach(SpeakerEngine.allCases) { engine in
+                    Text(engine.title).tag(engine.rawValue).disabled(!Transcriber.canUse(engine))
+                }
+            }.pickerStyle(.menu)
+            if !Transcriber.canUse(selectedEngine) {
+                Text("선택한 화자 구분 도구가 설치되어 있지 않습니다. 설치된 방식을 선택하세요.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Picker("전체 화자 수 상한", selection: $maxSpeakers) {
+                Text(selectedEngine == .community1 ? "자동" : "자동 (최대 10명)").tag(0)
+                ForEach(1...20, id: \.self) { Text("\($0)명").tag($0) }
+            }.pickerStyle(.menu)
+            Text("새로 추가하는 전사 작업에 적용됩니다.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct MeetingGenerationSettings: View {
+    @ObservedObject var notes: MeetingNotesModel
+    @State private var enteringCustomModel = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Picker("작성할 AI", selection: $notes.provider) {
+                    ForEach(MeetingLLMProvider.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented).frame(maxWidth: 260)
+                Button { Task { await notes.refreshAccounts() } } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(DocumentButtonStyle()).help("설치와 로그인 상태 다시 확인")
+                    .accessibilityLabel("AI 연결 다시 확인").disabled(notes.checking)
+                if notes.checking { ProgressView().controlSize(.small) }
+            }
+            ForEach(notes.statuses) { status in
+                Label("\(status.provider.title) · \(status.detail)", systemImage: status.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(status.ready ? Color.secondary : Color.orange)
+            }
+            Picker("모델", selection: Binding(get: {
+                if enteringCustomModel { return "__custom__" }
+                return notes.model.isEmpty || notes.models.contains(where: { $0.id == notes.model }) ? notes.model : "__custom__"
+            }, set: { value in
+                enteringCustomModel = value == "__custom__"
+                if !enteringCustomModel {
+                    if notes.provider == .codex { notes.codexModel = value } else { notes.claudeModel = value }
+                }
+            })) {
+                Text("기본 모델 (자동)").tag("")
+                ForEach(notes.models) { Text($0.title).tag($0.id) }
+                Divider()
+                Text("직접 입력…").tag("__custom__")
+            }.pickerStyle(.menu)
+                .accessibilityLabel("회의록 작성 모델 선택")
+            if enteringCustomModel || (!notes.model.isEmpty && !notes.models.contains(where: { $0.id == notes.model })) {
+                TextField("모델 이름", text: notes.provider == .codex ? $notes.codexModel : $notes.claudeModel)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("사용자 지정 회의록 모델")
+            }
+            if notes.provider == .codex, let error = notes.modelListError {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            }
+            TextField("추가 요청 · 예: 일정과 담당자 중심으로 정리", text: $notes.extraRequest, axis: .vertical)
+                .textFieldStyle(.roundedBorder).lineLimit(1...3)
+            Text("설치된 Codex·Claude의 기존 구독 로그인을 사용합니다. 회의록 작성 시 전사와 화자 정보가 선택한 AI로 전달됩니다.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
+    }
+}
+
+struct BatchRecordingWorkflow: View {
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var recorder: Recorder
+    @ObservedObject var notes: MeetingNotesModel
+    let recordings: [SavedRecording]
+    @State private var maxSpeakers = 0
+    @State private var track = TranscriptionTrack.full
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("녹음 \(recordings.count)개 선택").font(.title2.bold())
+            TranscriptionTrackPicker(selection: $track, folders: recordings.map(\.folder))
+            SpeakerOptions(maxSpeakers: $maxSpeakers)
+            Button("선택한 녹음 전사 시작") {
+                recorder.transcribe(recordings.map(\.folder), track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
+                if recorder.isTranscribing { openWindow(id: "transcriptions") }
+            }.disabled(!recorder.canAddTranscriptions || !Transcriber.isAvailable)
+            Divider()
+            MeetingGenerationSettings(notes: notes)
+            Text("전사가 필요한 녹음은 먼저 전사한 뒤 회의록을 작성합니다.")
+                .font(.caption).foregroundStyle(.secondary)
+            Button("선택한 녹음 회의록 작성") {
+                recorder.generateMinutes(recordings, track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
+                if recorder.isTranscribing { openWindow(id: "transcriptions") }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!recorder.canAddTranscriptions || notes.selectedStatus?.ready != true)
+        }.padding(20).card()
     }
 }
