@@ -23,7 +23,7 @@ struct MeetingProjectSearchView<TaskRow: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                TextField("녹음 제목, 결정 사항, 할 일, 회의록, 전사에서 찾기", text: $query)
+                TextField("녹음 제목, 메모·태그, 결정 사항, 할 일, 회의록, 전사에서 찾기", text: $query)
                     .focused($focused).textFieldStyle(.roundedBorder)
                     .onSubmit { search() }
                 Picker("검색 범위", selection: $scope) {

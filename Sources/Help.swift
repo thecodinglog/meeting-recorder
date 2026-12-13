@@ -48,6 +48,14 @@ enum HelpSnapshot {
             try? "전사 · 신사업 주간 회의\n\n[00:00:05] 나: 다음 주 일정을 확인하겠습니다.\n"
                 .write(to: demoFolder.appendingPathComponent(Transcriber.transcriptName), atomically: true, encoding: .utf8)
             try? RecordingBookmarks.save([RecordingBookmark(time: 24.5, note: "일정 확정")], in: demoFolder)
+            _ = try? RecordingRanges.updating(RecordingRange(name: "다음 주 일정", start: 20, end: 43),
+                                             in: demoFolder, duration: 72)
+            try? JSONEncoder().encode(MeetingMemo(text: "다음 주에 예산안 검토", tagInput: "신사업 주간회의"))
+                .write(to: demoFolder.appendingPathComponent(MeetingMemo.fileName))
+            let unfinished = demo.appendingPathComponent("복구 대기 중인 회의", isDirectory: true)
+                .appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
+            try? FileManager.default.createDirectory(at: unfinished, withIntermediateDirectories: true)
+            try? Data(count: 48_000).write(to: unfinished.appendingPathComponent("시스템.pcm"))
             let idle = Recorder(baseFolder: demo)
             pages.append(("settings", AnyView(SettingsView(recorder: idle)), CGSize(width: 520, height: 680)))
             await idle.library.refresh()
@@ -57,6 +65,7 @@ enum HelpSnapshot {
             pages.append(("panel-idle", AnyView(snapshotPanel(idle)), CGSize(width: 340, height: 760)))
             pages.append(("recordings", AnyView(RecordingsView(library: idle.library, recorder: idle)), CGSize(width: 1020, height: 800)))
             pages.append(("recordings-edit", AnyView(RecordingsView(library: idle.library, recorder: idle, initialEditing: true)), CGSize(width: 1020, height: 800)))
+            pages.append(("recovery", AnyView(RecordingRecoveryView(recorder: idle, library: idle.library)), CGSize(width: 650, height: 480)))
             pages.append(("transcription-progress", AnyView(TranscriptionProgressView(source: "신사업 주간 회의", operation: "전사", queuedCount: 1).padding(24)), CGSize(width: 620, height: 190)))
             let recording = Recorder()
             recording.previewRecordingState()
@@ -333,6 +342,8 @@ enum HelpContent {
                 "목록에서 하나 이상 선택하고 **삭제** 또는 우클릭 → **휴지통으로 이동**을 누르세요. 확인하면 해당 폴더 안의 모든 파일을 옮깁니다. Finder의 휴지통에서 복원한 뒤 목록을 새로 고치세요.",
                 "**녹음 목록 · 재생과 편집**은 처음에 재생 모드로 열립니다. 파형을 클릭·드래그해 탐색하고 **편집**을 누르면 노란색 좌우 핸들이 나타납니다. 핸들을 끌어 남길 구간을 정하고 **자르기 적용**을 누르세요. **편집 취소**는 파일을 변경하지 않고 재생 모드로 돌아갑니다.",
                 "**재생 속도**는 0.75~2배로 조절할 수 있습니다. **무음 건너뛰기**는 파형을 불러온 뒤 2초 이상 조용한 구간을 건너뜁니다. 화자 샘플과 편집·품질 확인은 원래 속도로 재생합니다.",
+                "녹음을 다시 열면 마지막 재생 위치에서 이어 듣습니다. 끝까지 듣거나 파일을 자르면 처음으로 돌아갑니다. 화자·품질·편집 미리듣기와 구간 반복은 기존 위치를 유지합니다.",
+                "**중요 구간**에서 A와 B를 지정하고 파형 손잡이를 끌어 조절합니다. **A–B 반복**을 누르면 무음도 함께 재생합니다. 0.5초 이상인 구간에 이름을 붙여 저장하거나 편집 모드로 열 수 있습니다.",
                 "새 녹음에서 **녹음 품질**을 열면 마이크와 시스템 소리의 무음·입력 끊김 시각을 볼 수 있습니다. 구간을 누르면 2초 전부터 들려줍니다.",
                 "선택한 부분만 따로 저장하려면 **구간 저장…**에서 녹음 보관 폴더 바깥을 선택하세요. 원본은 유지되며, 저장한 M4A를 **공유**로 보낼 수 있습니다.",
                 "높은 비트레이트의 녹음에 **용량 줄이기**가 표시됩니다. 누르면 같은 폴더에 공유용 `용량 줄인 버전.m4a`를 추가합니다.",
@@ -343,6 +354,7 @@ enum HelpContent {
             ]),
             .text("**설정 → 저장 위치 → 폴더 변경**에서 새 녹음을 저장할 위치를 바꿉니다. 기본은 `~/Documents/회의녹음`입니다. 기존 녹음은 이전 위치에서 재생·편집할 수 있습니다. 백업은 각 위치에서 30일 후 정리합니다."),
             .text("외장 디스크나 네트워크 폴더는 녹음을 시작하기 전에 연결하세요. 먼저 이 Mac에 녹음하고 종료할 때 선택한 위치로 옮깁니다. 연결이 끊기면 녹음 목록에서 Mac에 보관한 원본을 열 수 있습니다."),
+            .text("**녹음 목록 → 복구함**에서 중단된 녹음의 원본 용량을 확인하고 **복구 재시도**를 누르세요. 공간이 부족하면 **다른 위치로 복구**를 선택하세요. 외장 디스크를 다시 연결한 뒤에는 **다시 저장**에서 옮길 위치를 지정합니다."),
             .bullets([
                 "**전체.m4a** — 상대방 소리와 내 목소리를 시간에 맞춰 합친 파일",
                 "**시스템.m4a** — 맥에서 나온 소리(회의 상대방)",
@@ -353,6 +365,7 @@ enum HelpContent {
             .text("패널의 **최근 전사 열기**, **최근 녹음 Finder에서 보기**, **저장 폴더 열기**로 바로 열 수 있습니다."),
             .text("**녹음 목록 · 재생과 편집**의 왼쪽 목록에서 문서 아이콘은 완성된 전사를, 폴더 아이콘은 해당 녹음의 저장 폴더를 엽니다. 전사가 없는 녹음에는 문서 아이콘이 표시되지 않습니다."),
             .text("녹음 이름·날짜나 전사·회의록 속 단어를 검색하세요. **전사·회의록에서 바로 듣기**에서 화자를 고르거나 문장을 누르면 3초 전부터 재생합니다. ⌘ 클릭으로 여러 녹음을, ⇧ 클릭으로 연속된 녹음을 고를 수 있습니다."),
+            .text("**녹음 메모 · 태그**를 추가하면 녹음 목록과 프로젝트에서 검색할 수 있습니다. 녹음 메모와 태그는 녹음 폴더에 저장하며 AI에 보내지 않습니다."),
             .text("녹음 중 패널에서 **책갈피**를 누르거나 ⌥⌘B를 누르면 10초 전 위치가 저장됩니다. 녹음 목록의 **책갈피**에서 해당 위치로 이동하거나 메모를 수정하세요. 재생 중에는 현재 위치에 추가할 수 있습니다."),
             .text("녹음 전 메뉴에서 녹음 가능 시간을 확인하세요. **설정 → 녹음 이상 알림**은 무음, 장치 변경과 남은 시간 30분·10분·5분·2분 미만을 알립니다. **저전력 작업 모드**에서 녹음 중 새 작업과 배터리 사용 중 자동 전사를 보류할 수 있습니다. 앱 사용량은 **지금 측정**, 작업별 사용량은 **작업 큐**에서 확인하세요."),
             .text("직접 고른 음성·영상 파일과 외부 녹음 폴더는 앱 저장 폴더로 가져와 녹음 목록에 표시합니다. 전사는 해당 녹음 폴더의 **전사.txt**에 저장하며, 화자를 확인한 뒤 **회의록 작성**으로 이어갈 수 있습니다. 선택한 원본은 유지합니다."),
@@ -394,6 +407,7 @@ enum HelpContent {
         ]),
         HelpSection(id: "minutes", title: "AI 회의록", icon: "doc.text", blocks: [
             .text("음성 전사와 회의록 작성은 별도 단계입니다. 녹음 목록에서 전사를 만든 뒤 화자 이름·역할을 입력하고 Codex 또는 Claude를 선택하세요."),
+            .text("회의록을 작성한 뒤 전사나 화자 정보가 바뀌면 변경 상태를 표시합니다. 내보내기와 비교 전에는 변경 여부를 확인하세요. 이전 화자 이름이 남아 있다면 비교 전에 가릴 표현에 추가하세요."),
             .text("일반·주간 회의, 고객 미팅, 전화 통화, 면접, 강의 양식을 선택하거나 직접 템플릿을 만드세요. 책갈피 시각과 메모는 이번 작성에 포함할 때만 선택한 AI로 보냅니다."),
             .text("**프로젝트 · 할 일**에서 선택한 녹음을 프로젝트로 묶고 결정사항과 담당자별 할 일을 모아볼 수 있습니다. **미리 알림…**을 선택하고 확인하면 해당 항목을 미리 알림의 기본 목록에 복사합니다."),
             .bullets([

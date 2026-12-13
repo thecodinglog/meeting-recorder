@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Testing
 @testable import MeetingRecorder
 
@@ -33,6 +34,141 @@ private struct RecordingFixture {
 }
 
 struct RecordingStoreTests {
+    @Test func playbackHistoryFollowsRenameButIgnoresStaleOrFinishedPositions() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let suite = "PlaybackHistoryTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let recording = try f.item()
+        var history = PlaybackHistory(defaults: defaults)
+        #expect(history.open(recording, duration: 4) == 0)
+        history.update(1.75, duration: 4)
+        history.close()
+        let renamed = try await f.store.rename(recording, to: "이어 듣기 시험")
+        var reopened = PlaybackHistory(defaults: defaults)
+        #expect(reopened.open(renamed, duration: 4) == 1.75)
+        reopened.update(.nan, duration: 4)
+        reopened.flush()
+        var edited = renamed
+        edited.editID = UUID()
+        #expect(reopened.open(edited, duration: 4) == 0)
+        #expect(reopened.open(renamed, duration: 1.8) == 0)
+        #expect(reopened.open(renamed, duration: 4) == 1.75)
+        reopened.update(3.95, duration: 4)
+        reopened.close()
+        var finished = PlaybackHistory(defaults: defaults)
+        #expect(finished.open(renamed, duration: 4) == 0)
+    }
+
+    @Test @MainActor func reopenedLibraryKeepsRangeEditsAndResetsHistoryAfterTrimming() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let suite = "PlaybackLibraryTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        @MainActor func newLibrary() -> RecordingLibrary {
+            RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true, resumeDefaults: defaults)
+        }
+        var range = RecordingRange(name: "질문", start: 0.25, end: 2.5)
+        let outside = RecordingRange(name: "기타", start: 0, end: 0.75)
+        do {
+            let library = newLibrary()
+            await library.refresh()
+            library.seek(to: 1.25)
+            library.pause()
+            #expect(library.saveRange(range))
+            #expect(library.saveRange(outside))
+            library.playRange(range)
+            #expect(library.repeatingRange == range)
+            #expect(library.position == range.start)
+            range.name = "질문과 답변"
+            range.end = 2.75
+            #expect(library.saveRange(range))
+            #expect(!library.isPlaying && library.repeatingRange == nil)
+            library.playSample(.init(start: 2, end: 2.8, speaker: "화자", text: "질문"))
+            library.playRange(range)
+            #expect(library.speakerSample == nil)
+            library.playDiagnostic(at: 2.5)
+            #expect(library.repeatingRange == nil)
+            library.pause()
+            library.trimStart = 0.3
+            library.trimEnd = 0.8
+            library.previewSelection()
+            for _ in 0..<40 where library.isPlaying { try await Task.sleep(for: .milliseconds(100)) }
+            #expect(!library.isPlaying)
+            #expect(abs(library.position - 0.8) < 0.15)
+            library.name = "질의응답"
+            await library.rename()
+            library.pause()
+            #expect(library.selected?.title == "질의응답")
+        }
+        let reopened = newLibrary()
+        await reopened.refresh()
+        #expect(reopened.position == 1.25)
+        #expect(reopened.ranges == [outside, range])
+        reopened.trimStart = 1
+        reopened.trimEnd = 3
+        try #require(await reopened.trim(includingTracks: false))
+        #expect(reopened.position == 0)
+        range.start = 0
+        range.end = 1.75
+        #expect(reopened.ranges == [range])
+        let edited = newLibrary()
+        await edited.refresh()
+        #expect(edited.position == 0)
+        #expect(edited.ranges == [range])
+        edited.playRange(range)
+        #expect(edited.saveRange(range, removing: true))
+        #expect(edited.repeatingRange == nil && !edited.isPlaying)
+        let folder = try #require(edited.selected?.folder)
+        #expect(try RecordingRanges.read(in: folder).isEmpty)
+    }
+
+    @Test @MainActor func mutedPlaybackRepeatsAtBAndNaturalEndClearsResumePosition() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let suite = "PlaybackLoopTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false,
+                                       playbackMuted: true, resumeDefaults: defaults)
+        await library.refresh()
+        defer { library.pause() }
+        let source = try #require(library.selected)
+        library.seek(to: 2.25)
+        library.pause()
+        library.skipSilence = true
+        library.playbackRate = 1.25
+        let range = RecordingRange(name: "두 번 듣기", start: 0.5, end: 1.5)
+        library.playRange(range)
+        // B에 도달한 뒤 A로 돌아가 재생 시계가 다시 진행하는지 확인한다.
+        var firstPass = false
+        var returnedToA = false
+        var secondPass = false
+        let observer = library.clock.$position.sink { value in
+            if value >= 1 { firstPass = true }
+            if firstPass && value < 0.8 { returnedToA = true }
+            if returnedToA && value >= 1 { secondPass = true }
+        }
+        for _ in 0..<60 where !secondPass { try await Task.sleep(for: .milliseconds(100)) }
+        observer.cancel()
+        #expect(secondPass)
+        #expect(library.isPlaying && library.repeatingRange == range)
+        library.pause()
+        #expect(library.repeatingRange == nil)
+        #expect(library.playbackRate == 1.25 && library.skipSilence)
+        var history = PlaybackHistory(defaults: defaults)
+        #expect(history.open(source, duration: library.duration) == 2.25)
+        library.seek(to: library.duration - 0.75)
+        library.togglePlayback()
+        for _ in 0..<40 where library.isPlaying { try await Task.sleep(for: .milliseconds(100)) }
+        #expect(!library.isPlaying)
+        #expect(abs(library.position - library.duration) < 0.15)
+        var finished = PlaybackHistory(defaults: defaults)
+        #expect(finished.open(source, duration: library.duration) == 0)
+    }
+
     @Test @MainActor func playbackControlsAndDiagnosticTimesSurviveEdits() async throws {
         let f = try RecordingFixture()
         defer { f.remove() }
@@ -459,7 +595,11 @@ extension RecordingStoreTests {
             .init(start: 1.1, end: 2.1, speaker: "화자", text: "남긴 구간")
         ], track: .full)
         _ = try MeetingDocuments.saveTranscript(document, in: f.folder)
+        let range = RecordingRange(name: "일정 논의", start: 0.5, end: 3.5)
+        _ = try RecordingRanges.updating(range, in: f.folder, duration: 12)
         let item = try await f.store.trim(recording, start: 1, end: 10, includingTracks: includingTracks)
+        let clipped = RecordingRange(id: range.id, name: range.name, start: 0, end: 2.5)
+        #expect(try RecordingRanges.read(in: item.folder) == [clipped])
         #expect(item.transcriptOutdated)
         #expect(!FileManager.default.fileExists(atPath: compact.path))
         #expect(MeetingDocuments.transcriptURL(in: f.folder) == nil)
@@ -484,6 +624,7 @@ extension RecordingStoreTests {
         #expect(process.terminationStatus == 0)
         #expect(try Data(contentsOf: restored.appendingPathComponent(f.folder.lastPathComponent)
             .appendingPathComponent(RecordingStore.compactAudioName)) == old)
+        #expect(try RecordingRanges.read(in: restored.appendingPathComponent(f.folder.lastPathComponent)) == [range])
         _ = try await f.store.createCompactAudio(for: item)
         #expect(abs(try await RecordingStore.duration(compact) - 9) < 0.1)
     }

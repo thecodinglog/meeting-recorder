@@ -8,7 +8,7 @@ struct RecordingDestination: Sendable {
             .appendingPathComponent("MeetingRecorder/ProtectedRecordings", isDirectory: true)
             .resolvingSymlinksInPath().standardizedFileURL
     }
-    private struct Identity: Equatable, Sendable {
+    struct Identity: Codable, Equatable, Sendable {
         let volume: UInt64
         let inode: UInt64
         let uuid: String?
@@ -22,7 +22,30 @@ struct RecordingDestination: Sendable {
             }
             volume = device
             inode = number
-            uuid = try? url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            uuid = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        }
+
+        func matchesAfterMount(_ other: Self) -> Bool {
+            inode == other.inode && (uuid == nil ? self == other : uuid == other.uuid)
+        }
+    }
+
+    struct RetryTarget: Codable, Equatable, Sendable {
+        static let fileName = ".recording-destination.json"
+        let path: String
+        let identity: Identity
+
+        static func read(in folder: URL) throws -> Self? {
+            let file = folder.appendingPathComponent(fileName)
+            guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+            return try JSONDecoder().decode(Self.self, from: RecordingInfo.readMetadata(file))
+        }
+
+        func available(in roots: Set<URL>) -> URL? {
+            guard let root = roots.first(where: { $0.path == path }),
+                  root.resolvingSymlinksInPath().standardizedFileURL.path == path,
+                  let current = try? Identity(root), identity.matchesAfterMount(current) else { return nil }
+            return root
         }
     }
     let working: URL
@@ -74,9 +97,41 @@ struct RecordingDestination: Sendable {
         working = workingRoot.appendingPathComponent(name, isDirectory: true)
         try fm.createDirectory(at: working, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         sourceIdentity = try Identity(working)
+        if protectedRoot != nil {
+            let retry = RetryTarget(path: root.path, identity: targetIdentity)
+            do {
+                try JSONEncoder().encode(retry).write(to: working.appendingPathComponent(RetryTarget.fileName),
+                                                      options: .withoutOverwriting)
+            } catch {
+                _ = rmdir(working.path)
+                throw error
+            }
+        }
     }
 
-    private static func syncDirectory(_ directory: URL) throws {
+    /// 사용자가 확인한 등록 위치만 허용한다. 같은 경로에 새로 생긴 디스크는 원래 위치로 취급하지 않는다.
+    init(retrying recording: SavedRecording, protectedRoot: URL, root: URL, roots: Set<URL>,
+         expected: Identity) throws {
+        working = recording.folder
+        guard working.deletingLastPathComponent().path == protectedRoot.path,
+              working.resolvingSymlinksInPath().standardizedFileURL.path == working.path,
+              try RecordingStore.recording(in: working) == recording,
+              roots.contains(root), root.path != protectedRoot.path,
+              !root.path.hasPrefix(protectedRoot.path + "/"),
+              root.resolvingSymlinksInPath().standardizedFileURL.path == root.path,
+              try Identity(root) == expected else {
+            throw RecordingError.invalid("녹음이나 저장 위치가 바뀌었습니다. 복구함을 새로 고치세요.")
+        }
+        if let target = try RetryTarget.read(in: working), target.path == root.path,
+           target.available(in: roots) == nil {
+            throw RecordingError.invalid("원래 디스크와 폴더가 맞는지 확인하세요.")
+        }
+        sourceIdentity = try Identity(working)
+        targetIdentity = expected
+        destination = root.appendingPathComponent(working.lastPathComponent, isDirectory: true)
+    }
+
+    static func syncDirectory(_ directory: URL) throws {
         let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
@@ -92,10 +147,27 @@ struct RecordingDestination: Sendable {
         guard try Identity(root) == targetIdentity, try Identity(working) == sourceIdentity,
               !RecordingRecovery.isPending(in: working) else { throw changed }
         let recording = try RecordingStore.recording(in: working)
-        let names = try fm.contentsOfDirectory(atPath: working.path)
-        let allowed: Set<String> = ["전체.m4a", "마이크.m4a", "시스템.m4a", ".tracks.json",
-                                    RecordingBookmarks.fileName, RecordingQuality.fileName]
-        guard names.contains("전체.m4a"), Set(names).isSubset(of: allowed) else { throw changed }
+        if recording.audio.lastPathComponent != "전체.m4a" {
+            guard let data = try? RecordingInfo.readMetadata(working.appendingPathComponent(RecordingInfo.fileName)),
+                  let info = try? JSONDecoder().decode(RecordingInfo.self, from: data),
+                  info.audioFile == recording.audio.lastPathComponent
+            else { throw changed }
+        }
+        let names = try fm.contentsOfDirectory(atPath: working.path).filter { $0 != ".DS_Store" }
+        let allowed = Set(["전체.m4a", "마이크.m4a", "시스템.m4a", ".tracks.json", RecordingInfo.fileName,
+                           RecordingBookmarks.fileName, RecordingQuality.fileName, RecordingStore.compactAudioName,
+                           RecordingRanges.fileName, MeetingMemo.fileName, ".meeting-project.json",
+                           MeetingTransmissionLog.fileName, QueueReceipt.fileName, RetryTarget.fileName,
+                           recording.audio.lastPathComponent] + MeetingDocuments.derivedNames)
+        guard recording.audio.pathExtension.lowercased() == "m4a",
+              !recording.audio.lastPathComponent.hasPrefix("."),
+              !RecordingStore.trackNames.contains(recording.audio.lastPathComponent),
+              names.contains(recording.audio.lastPathComponent), Set(names).isSubset(of: allowed) else {
+            throw RecordingError.invalid("전체 녹음과 폴더 안의 추가 파일을 확인하세요. Mac에 원본을 보관했습니다.")
+        }
+        guard !fm.fileExists(atPath: destination.path) else {
+            throw RecordingError.invalid("대상에 같은 이름의 폴더가 있습니다. 녹음 이름을 바꾼 뒤 다시 시도하세요.")
+        }
         let stage = root.appendingPathComponent(".meeting-save-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let stageIdentity = try Identity(stage)
@@ -103,10 +175,13 @@ struct RecordingDestination: Sendable {
             if (try? Identity(stage)) == stageIdentity { try? fm.removeItem(at: stage) }
         }
         var originals: [RecordingSpace.File] = [], copies: [RecordingSpace.File] = []
-        for name in names + [RecordingInfo.fileName] {
+        let marker = RecordingSpace.File(working.appendingPathComponent(RetryTarget.fileName))
+        guard !names.contains(RetryTarget.fileName) || marker != nil else { throw changed }
+        let files = names.filter { $0 != RetryTarget.fileName }
+        for name in files + (files.contains(RecordingInfo.fileName) ? [] : [RecordingInfo.fileName]) {
             try Task.checkCancellation()
             let copy = stage.appendingPathComponent(name)
-            if name == RecordingInfo.fileName {
+            if name == RecordingInfo.fileName && !files.contains(name) {
                 let info = RecordingInfo(title: recording.title, audioFile: recording.audio.lastPathComponent,
                                          createdAt: recording.createdAt)
                 try JSONEncoder().encode(info).write(to: copy, options: .withoutOverwriting)
@@ -138,9 +213,14 @@ struct RecordingDestination: Sendable {
             guard let final = RecordingSpace.File(destination.appendingPathComponent(copy.url.lastPathComponent)),
                   final.number == copy.number, final.bytes == copy.bytes, final.modified == copy.modified else { throw changed }
         }
+        guard originals.allSatisfy({ RecordingSpace.File($0.url) == $0 }),
+              RecordingSpace.File(working.appendingPathComponent(RetryTarget.fileName)) == marker,
+              Set(try fm.contentsOfDirectory(atPath: working.path).filter { $0 != ".DS_Store" }) == Set(names),
+              !RecordingRecovery.isPending(in: working) else { throw changed }
         for file in originals where RecordingSpace.File(file.url) == file {
             try? fm.removeItem(at: file.url)
         }
+        if let marker, RecordingSpace.File(marker.url) == marker { try? fm.removeItem(at: marker.url) }
         // 추가된 파일이 있다면 보존한다.
         _ = rmdir(working.path)
         return destination

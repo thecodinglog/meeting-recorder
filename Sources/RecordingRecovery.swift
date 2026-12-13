@@ -89,8 +89,15 @@ final class RecordingJournal {
 final class RecordingRecoveryLease {
     private let descriptor: Int32
     init(directory: URL) throws {
-        descriptor = open(directory.appendingPathComponent("lock").path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        let path = directory.appendingPathComponent("lock").path
+        let existing = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        descriptor = existing >= 0 ? existing : open(path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var status = stat()
+        guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
+            close(descriptor)
+            throw RecordingError.invalid("복구 잠금 파일을 확인할 수 없습니다.")
+        }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
             let code = errno
             close(descriptor)
@@ -104,6 +111,7 @@ enum RecordingRecovery {
     struct Result {
         var folders: [URL] = []
         var errors: [String] = []
+        var failures: [URL: String] = [:]
     }
 
     static func recover(in roots: [URL]) async -> Result {
@@ -120,6 +128,7 @@ enum RecordingRecovery {
                         if let restored = try await recoverDestination(folder) { result.folders.append(restored) }
                     } catch {
                         result.errors.append("\(folder.lastPathComponent): \(error.localizedDescription)")
+                        result.failures[folder.resolvingSymlinksInPath().standardizedFileURL] = error.localizedDescription
                     }
                 }
             } catch {
@@ -139,35 +148,60 @@ enum RecordingRecovery {
         FileManager.default.fileExists(atPath: folder.appendingPathComponent(RecordingJournal.directoryName).path)
     }
 
-    private static func recoverDestination(_ original: URL) async throws -> URL? {
+    static func recoverDestination(_ original: URL, to alternate: URL? = nil,
+                                   expected: RecoveryShelf.Entry? = nil) async throws -> URL? {
         let fm = FileManager.default
-        var folder = original
         // 완료 표시(디렉터리 이름 변경) 뒤 청소 중 종료됐던 파일도 정리한다.
-        let completed = folder.appendingPathComponent(RecordingJournal.directoryName + "-complete")
+        let completed = original.appendingPathComponent(RecordingJournal.directoryName + "-complete")
         if fm.fileExists(atPath: completed.path) { try? fm.removeItem(at: completed) }
-        var directory = folder.appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
-        guard fm.fileExists(atPath: directory.path) else { return nil }
+        guard isPending(in: original) else { return nil }
+        let folder = original.resolvingSymlinksInPath().standardizedFileURL
+        let directory = folder.appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
         let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard values.isDirectory == true, values.isSymbolicLink != true else { return nil }
         let lease: RecordingRecoveryLease
         do { lease = try RecordingRecoveryLease(directory: directory) }
         catch let error as POSIXError where error.code == .EWOULDBLOCK { return nil }
         defer { withExtendedLifetime(lease) {} }
-        // 이전 버전에서 이미 편집한 녹음은 건드리지 않는다. 재시도도 새 폴더에서 이어간다.
-        if fm.fileExists(atPath: folder.appendingPathComponent(RecordingInfo.fileName).path) {
-            folder = original.deletingLastPathComponent().appendingPathComponent("복구-\(UUID().uuidString)", isDirectory: true)
-            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-            let moved = folder.appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
-            try fm.moveItem(at: directory, to: moved)
-            directory = moved
+        let source = try RecoveryShelf.Entry.interrupted(folder)
+        if let expected, source != expected { throw RecoveryShelf.changed }
+        // 이미 편집한 녹음은 별도 폴더에 복구한다. 변환 중에는 원본의 위치를 바꾸지 않는다.
+        let edited = fm.fileExists(atPath: folder.appendingPathComponent(RecordingInfo.fileName).path)
+        if alternate != nil || edited {
+            return try await recoverSeparately(source, in: alternate ?? folder.deletingLastPathComponent(), edited: edited)
         }
         let stage = directory.appendingPathComponent("export", isDirectory: true)
         if fm.fileExists(atPath: stage.path) { try fm.removeItem(at: stage) }
-        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+        let stageID = try RecordingDestination.Identity(stage)
+        defer {
+            if (try? RecordingDestination.Identity(stage)) == stageID { try? fm.removeItem(at: stage) }
+        }
+        let tracks = try await render(directory: directory, into: stage)
+        let outputs = tracks.map(\.url) + [stage.appendingPathComponent("전체.m4a")]
+        guard try RecordingDestination.Identity(stage) == stageID, try RecoveryShelf.Entry.interrupted(folder) == source,
+              !fm.fileExists(atPath: folder.appendingPathComponent(RecordingInfo.fileName).path) else {
+            throw RecoveryShelf.changed
+        }
+        for output in outputs {
+            let destination = folder.appendingPathComponent(output.lastPathComponent)
+            guard rename(output.path, destination.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        try saveOffsets(tracks, in: folder)
+        try commit(directory: directory, folder: folder,
+                   outputs: outputs.map { folder.appendingPathComponent($0.lastPathComponent) })
+        return folder
+    }
+
+    private static func render(directory: URL, into stage: URL) async throws -> [Track] {
+        let fm = FileManager.default
         var tracks: [Track] = []
         for (name, channels) in RecordingJournal.names {
             let source = directory.appendingPathComponent(name + ".pcm")
             guard fm.fileExists(atPath: source.path) else { continue }
+            guard RecordingSpace.File(source) != nil else { throw RecoveryShelf.changed }
             let output = stage.appendingPathComponent(name + ".m4a")
             if let track = try await exportTrack(source: source, channels: channels, output: output) {
                 tracks.append(track)
@@ -179,17 +213,70 @@ enum RecordingRecovery {
         }
         let mixed = stage.appendingPathComponent("전체.m4a")
         try await Mixer.mix(tracks, to: mixed)
-        // rename은 같은 파일시스템에서 원자적으로 교체한다. 도중 실패해도 journal은 남는다.
-        for output in tracks.map(\.url) + [mixed] {
-            let destination = folder.appendingPathComponent(output.lastPathComponent)
-            guard rename(output.path, destination.path) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        return tracks
+    }
+
+    /// CAF와 M4A를 모두 대상 디스크에서 만든다. 원래 디스크의 여유 공간이 부족해도 재시도할 수 있다.
+    private static func recoverSeparately(_ source: RecoveryShelf.Entry, in target: URL, edited: Bool) async throws -> URL {
+        let fm = FileManager.default
+        let root = target.resolvingSymlinksInPath().standardizedFileURL
+        let folder = source.folder
+        let markers = [RecordingInfo.fileName, "전체.m4a", "시스템.m4a", "마이크.m4a"]
+        guard root.path != folder.path, !root.path.hasPrefix(folder.path + "/"),
+              !isPending(in: root), !root.pathComponents.contains(RecordingJournal.directoryName),
+              !markers.contains(where: { fm.fileExists(atPath: root.appendingPathComponent($0).path) }) else {
+            throw RecordingError.invalid("개별 녹음 폴더 밖에서 복구할 위치를 선택하세요.")
+        }
+        let directory = folder.appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
+        let targetID = try RecordingDestination.Identity(root)
+        let id = UUID().uuidString
+        let stage = root.appendingPathComponent(".recovering-\(id)", isDirectory: true)
+        let prefix = String(folder.lastPathComponent.prefix(32))
+        let name = prefix.utf8.count <= 160 ? prefix : "녹음"
+        let destination = root.appendingPathComponent("\(name)-복구-\(id.prefix(8))", isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let stageID = try RecordingDestination.Identity(stage)
+        defer {
+            if (try? RecordingDestination.Identity(stage)) == stageID { try? fm.removeItem(at: stage) }
+        }
+        let tracks = try await render(directory: directory, into: stage)
+        try saveOffsets(tracks, in: stage)
+        if !edited {
+            for name in [RecordingBookmarks.fileName, RecordingQuality.fileName, RecordingRanges.fileName, MeetingMemo.fileName] {
+                let original = folder.appendingPathComponent(name)
+                if RecordingSpace.File(original) != nil {
+                    try RecordingInfo.readMetadata(original).write(to: stage.appendingPathComponent(name), options: .withoutOverwriting)
+                }
             }
         }
-        try saveOffsets(tracks, in: folder)
-        try commit(directory: directory, folder: folder,
-            outputs: (tracks.map(\.url) + [mixed]).map { folder.appendingPathComponent($0.lastPathComponent) })
-        return folder
+        let files = try fm.contentsOfDirectory(at: stage, includingPropertiesForKeys: nil)
+        let saved = try files.map { url -> RecordingSpace.File in
+            guard let file = RecordingSpace.File(url), file.bytes > 0 else { throw RecoveryShelf.changed }
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.synchronize()
+            return file
+        }
+        try RecordingDestination.syncDirectory(stage)
+        guard try RecordingDestination.Identity(root) == targetID, try RecordingDestination.Identity(stage) == stageID,
+              try RecoveryShelf.Entry.interrupted(folder) == source else { throw RecoveryShelf.changed }
+        guard renamex_np(stage.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        try RecordingDestination.syncDirectory(root)
+        guard try RecordingDestination.Identity(root) == targetID, try RecordingDestination.Identity(destination) == stageID,
+              try RecoveryShelf.Entry.interrupted(folder) == source else { throw RecoveryShelf.changed }
+        for file in saved {
+            guard let copy = RecordingSpace.File(destination.appendingPathComponent(file.url.lastPathComponent)),
+                  copy.number == file.number, copy.bytes == file.bytes, copy.modified == file.modified else {
+                throw RecoveryShelf.changed
+            }
+        }
+        do { try finishJournal(directory) }
+        catch {
+            throw RecordingError.invalid("복구한 파일을 \(destination.path)에 저장했습니다. 복구 원본을 정리하지 못했습니다. \(error.localizedDescription)")
+        }
+        return destination
     }
 
     static func restoreTrack(name: String, channels: Int, directory: URL, destination: URL,
@@ -224,7 +311,11 @@ enum RecordingRecovery {
             defer { try? file.close() }
             try file.synchronize()
         }
-        let completed = folder.appendingPathComponent(RecordingJournal.directoryName + "-complete")
+        try finishJournal(directory)
+    }
+
+    private static func finishJournal(_ directory: URL) throws {
+        let completed = directory.deletingLastPathComponent().appendingPathComponent(RecordingJournal.directoryName + "-complete")
         try FileManager.default.moveItem(at: directory, to: completed)
         try? FileManager.default.removeItem(at: completed)
     }

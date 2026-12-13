@@ -405,6 +405,7 @@ actor RecordingStore {
             try fm.removeItem(at: derived)
         }
         try RecordingBookmarks.trim(in: stage, start: start, end: end)
+        try RecordingRanges.trim(in: stage, start: start, end: end)
         if let quality = try RecordingQuality.read(in: stage) {
             try quality.clipped(from: start, to: end).save(in: stage)
         }

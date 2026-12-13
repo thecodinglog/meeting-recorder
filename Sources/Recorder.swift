@@ -139,6 +139,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     private var iconSystemPeak: Float = 0
     private var iconMicPeak: Float = 0
     @Published private var recovering = false
+    @Published private(set) var recoveryErrors: [URL: String] = [:]
     @Published private var quitAfterSave = false
     private var isStopping = false
     private var stopAfterStart = false
@@ -232,6 +233,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             isSaving = true
             Task {
                 let recovered = await RecordingRecovery.recover(in: storage.folders)
+                recoveryErrors = recovered.failures
                 if !recovered.folders.isEmpty {
                     lastRecording = recovered.folders.last?.appendingPathComponent("전체.m4a")
                     await library.refresh(select: recovered.folders.last)
@@ -239,7 +241,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
                 var notices: [String] = []
                 if !recovered.folders.isEmpty { notices.append("중단된 녹음 \(recovered.folders.count)개를 복구했습니다.") }
                 if !recovered.errors.isEmpty {
-                    notices.append("일부 녹음을 복구하지 못했습니다. 원본을 보관하고 다음 실행에서 다시 시도합니다.\n" + recovered.errors.joined(separator: "\n"))
+                    notices.append("녹음 \(recovered.errors.count)개를 복구하지 못했습니다. 녹음 목록의 복구함에서 원본을 확인하고 다시 시도하세요.\n" + recovered.errors.prefix(2).joined(separator: "\n"))
                 }
                 if queue == nil, baseFolder == nil {
                     await transcriptionQueue.restorePending(in: storage.folders)
@@ -514,6 +516,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         } else if isTranscribing {
             return
         }
+        library.pause()
         NSApp.terminate(nil)
     }
 
@@ -529,6 +532,25 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     var canChangeStorage: Bool { !isStarting && !isRecording && !isSaving && !isTranscribing && !library.isBusy && !quitAfterSave }
+
+    func recover(_ entry: RecoveryShelf.Entry, from shelf: RecoveryShelf, to destination: URL?) async throws -> URL {
+        guard canChangeStorage, !library.isLoading, !hasPendingWork(in: entry.folder) else {
+            throw RecordingError.invalid("녹음과 대기 중인 작업이 끝난 뒤 다시 시도하세요.")
+        }
+        recovering = true
+        isSaving = true
+        defer { recovering = false; isSaving = false; finishQuitIfReady() }
+        do {
+            let saved = try await library.recover(entry, from: shelf, to: destination)
+            recoveryErrors[entry.folder] = nil
+            if entry.recording == nil { lastRecording = saved.appendingPathComponent("전체.m4a") }
+            message = "저장 완료 · \(saved.path)"
+            return saved
+        } catch {
+            recoveryErrors[entry.folder] = error.localizedDescription
+            throw error
+        }
+    }
 
     func chooseStorageFolder() async {
         guard canChangeStorage else { return }
@@ -669,7 +691,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
                 } catch { notice.append("선택한 위치로 옮기지 못했습니다. \(error.localizedDescription)") }
             }
             if savedFolder == sink.folder {
-                notice.append("이 Mac에 보관했습니다. \(savedFolder.path)")
+                notice.append("이 Mac에 보관했습니다. 녹음 목록의 복구함에서 다시 저장할 수 있습니다. \(savedFolder.path)")
             }
             if message == Self.protectedNotice { message = nil }
         }

@@ -7,6 +7,8 @@ struct RecordingEditor: View {
     let editingUnavailable: Bool
     let apply: () -> Void
     @State private var exportedClip: URL?
+    @State private var rangeBounds = RecordingRangeBounds()
+    @State private var showRanges = false
 
     var body: some View {
         VStack(spacing: 14) {
@@ -41,7 +43,7 @@ struct RecordingEditor: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            RecordingTimeline(library: library, editing: editing)
+            RecordingTimeline(library: library, editing: editing, rangeBounds: $rangeBounds, showRanges: showRanges)
                 .disabled(library.isBusy || library.duration <= 0)
 
             HStack(spacing: 24) {
@@ -106,14 +108,26 @@ struct RecordingEditor: View {
                     Spacer()
                     Toggle("무음 건너뛰기", isOn: $library.skipSilence).toggleStyle(.switch)
                         .help("일반 재생에서 2초 이상 조용한 구간을 건너뜁니다. 원음은 유지됩니다.")
-                        .disabled(library.waveform.isEmpty)
+                        .disabled(library.waveform.isEmpty || library.repeatingRange != nil)
                 }.controlSize(.small).disabled(library.isBusy || library.duration <= 0)
                 Text("파형을 클릭·드래그해 재생 위치를 이동하세요. ‘편집’을 누르면 좌우 자르기 핸들이 나타납니다.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
+                RecordingRangeEditor(library: library, editingUnavailable: editingUnavailable,
+                                     bounds: $rangeBounds, expanded: $showRanges) { range in
+                    enterEditing()
+                    library.trimStart = range.start
+                    library.trimEnd = range.end
+                }
+                .id(library.selected?.id)
             }
         }
         .padding(20).card()
-        .onChange(of: library.selected?.id) { _, _ in exportedClip = nil }
+        .onChange(of: library.selected?.id) { _, _ in
+            exportedClip = nil
+            rangeBounds = RecordingRangeBounds()
+            showRanges = false
+        }
     }
 
     private func saveClip() {
@@ -138,6 +152,8 @@ struct RecordingEditor: View {
     private func enterEditing() {
         exportedClip = nil
         library.pause()
+        rangeBounds = RecordingRangeBounds()
+        showRanges = false
         library.trimStart = 0
         library.trimEnd = library.duration
         editing = true
@@ -160,6 +176,8 @@ struct RecordingEditor: View {
 struct RecordingTimeline: View {
     @ObservedObject var library: RecordingLibrary
     let editing: Bool
+    @Binding var rangeBounds: RecordingRangeBounds
+    let showRanges: Bool
     @State private var seeking = false
     @State private var dragAnchor: Double?
 
@@ -220,6 +238,15 @@ struct RecordingTimeline: View {
                     if handles {
                         context.stroke(Path(CGRect(x: startX, y: 1, width: max(0, endX - startX), height: size.height - 2)),
                                        with: .color(.yellow), lineWidth: 2)
+                    } else if !library.ranges.isEmpty {
+                        // 전체 표시는 하나의 경로로 그린다. 선택한 구간에만 조절 핸들을 붙인다.
+                        var marks = Path()
+                        for range in library.ranges {
+                            let left = 14 + CGFloat(range.start / duration) * usable
+                            let length = CGFloat((range.end - range.start) / duration) * usable
+                            marks.addRect(CGRect(x: left, y: size.height - 4, width: max(1, length), height: 3))
+                        }
+                        context.fill(marks, with: .color(.teal.opacity(0.8)))
                     }
                 }
                 .contentShape(Rectangle())
@@ -260,6 +287,9 @@ struct RecordingTimeline: View {
                 if handles {
                     handle(start: true, width: width).position(x: startX - 7, y: height / 2)
                     handle(start: false, width: width).position(x: endX + 7, y: height / 2)
+                } else if showRanges || library.repeatingRange != nil {
+                    RecordingRangeOverlay(library: library, bounds: $rangeBounds, editable: showRanges,
+                                          width: width, height: height)
                 }
             }
             .coordinateSpace(name: "recordingTrim")
@@ -283,7 +313,6 @@ struct RecordingTimeline: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("recordingTrim"))
                 .onChanged { value in
-                    library.pause()
                     if dragAnchor == nil { dragAnchor = start ? library.trimStart : library.trimEnd }
                     let movement = Double(value.translation.width / max(width - 28, 1)) * library.duration
                     updateHandle(start: start, time: (dragAnchor ?? 0) + movement)
@@ -301,9 +330,14 @@ struct RecordingTimeline: View {
     }
 
     private func updateHandle(start: Bool, time: Double) {
-        library.pause()
+        if library.isPlaying || library.isPreparingSample { library.pause() }
         let rounded = (time * 10).rounded() / 10
-        if start { library.trimStart = TrimTimelineMath.start(rounded, end: library.trimEnd, duration: library.duration) }
-        else { library.trimEnd = TrimTimelineMath.end(rounded, start: library.trimStart, duration: library.duration) }
+        if start {
+            let value = TrimTimelineMath.start(rounded, end: library.trimEnd, duration: library.duration)
+            if value != library.trimStart { library.trimStart = value }
+        } else {
+            let value = TrimTimelineMath.end(rounded, start: library.trimStart, duration: library.duration)
+            if value != library.trimEnd { library.trimEnd = value }
+        }
     }
 }

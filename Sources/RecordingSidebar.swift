@@ -59,7 +59,8 @@ struct RecordingSidebar: View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("이름·날짜·전사·회의록 검색", text: $query).textFieldStyle(.plain)
+                TextField("이름·날짜·메모·태그·전사·회의록", text: $query).textFieldStyle(.plain)
+                    .accessibilityLabel("녹음 이름·날짜·메모·태그·전사·회의록 검색")
                 if !query.isEmpty {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).accessibilityLabel("검색 지우기")

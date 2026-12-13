@@ -195,6 +195,130 @@ struct RecordingRecoveryTests {
 }
 
 extension RecordingRecoveryTests {
+    @Test @MainActor func recoveringThroughLibraryUnlocksAndSelectsThePublishedRecording() async throws {
+        let f = try RecoveryFixture()
+        defer { f.clean() }
+        try f.writeBoth()
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        let shelf = await RecoveryShelf.scan(roots: library.storageRoots)
+        let entry = try #require(shelf.entries.first)
+        library.beforeFolderChange = { throw RecordingError.invalid("시험 중인 편집") }
+        await #expect(throws: RecordingError.self) { try await library.recover(entry, from: shelf, to: nil) }
+        #expect(!library.isBusy && RecordingRecovery.isPending(in: f.folder))
+        library.beforeFolderChange = nil
+        let saved = try await library.recover(entry, from: shelf, to: nil)
+        #expect(!library.isBusy && !library.isLoading && library.selected?.folder == saved)
+        #expect(library.duration > 1.2 && library.items.count == 1)
+    }
+
+    @Test func shelfFindsAndRecoversPCMWithoutM4A() async throws {
+        let f = try RecoveryFixture()
+        defer { f.clean() }
+        try f.writeBoth()
+        let roots: Set<URL> = [f.root.resolvingSymlinksInPath().standardizedFileURL]
+        #expect(try await RecordingStore(baseFolder: f.root).list().isEmpty)
+        let shelf = await RecoveryShelf.scan(roots: roots)
+        #expect(shelf.warnings.isEmpty)
+        let entry = try #require(shelf.entries.first)
+        #expect(entry.recording == nil)
+        #expect(entry.bytes == 10 * (4_800 * 6 + 40))
+        await #expect(throws: RecordingError.self) {
+            try await shelf.perform(entry, to: nil, roots: [])
+        }
+        let folder = try await shelf.perform(entry, to: nil, roots: roots)
+        #expect(folder.path == f.folder.resolvingSymlinksInPath().path)
+        #expect(!RecordingRecovery.isPending(in: f.folder))
+        #expect(await RecoveryShelf.scan(roots: roots).entries.isEmpty)
+        #expect(try await RecordingStore.duration(folder.appendingPathComponent("전체.m4a")) > 1.2)
+    }
+
+    @Test func shelfRefusesLockedOrReplacedRecording() async throws {
+        let f = try RecoveryFixture()
+        defer { f.clean() }
+        try f.writeBoth()
+        let roots: Set<URL> = [f.root.resolvingSymlinksInPath().standardizedFileURL]
+        let shelf = await RecoveryShelf.scan(roots: roots)
+        let entry = try #require(shelf.entries.first)
+        do {
+            let lease = try RecordingRecoveryLease(directory: f.journal)
+            await #expect(throws: RecordingError.self) { try await shelf.perform(entry, to: nil, roots: roots) }
+            withExtendedLifetime(lease) {}
+        }
+        let source = f.journal.appendingPathComponent("시스템.pcm")
+        let data = try Data(contentsOf: source)
+        try data.write(to: source, options: .atomic)
+        await #expect(throws: RecordingError.self) { try await shelf.perform(entry, to: nil, roots: roots) }
+        #expect(try Data(contentsOf: source) == data)
+        #expect(!FileManager.default.fileExists(atPath: f.folder.appendingPathComponent("전체.m4a").path))
+    }
+
+    @Test func alternateRecoveryPreservesExistingFilesAndCleansOnlyJournal() async throws {
+        let f = try RecoveryFixture()
+        defer { f.clean() }
+        try f.writeBoth()
+        let alternate = f.root.appendingPathComponent("다른 위치", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: alternate.appendingPathComponent("회의"), withIntermediateDirectories: true)
+        let existing = alternate.appendingPathComponent("회의/전체.m4a")
+        let before = f.folder.appendingPathComponent("전체.m4a")
+        try Data([3]).write(to: existing)
+        try Data([4]).write(to: before)
+        try RecordingQuality().save(in: f.folder)
+        let roots: Set<URL> = [f.root.resolvingSymlinksInPath().standardizedFileURL]
+        let shelf = await RecoveryShelf.scan(roots: roots)
+        let entry = try #require(shelf.entries.first)
+        await #expect(throws: RecordingError.self) { try await shelf.perform(entry, to: f.journal, roots: roots) }
+        #expect(RecordingRecovery.isPending(in: f.folder))
+        let saved = try await shelf.perform(entry, to: alternate, roots: roots)
+        #expect(saved.deletingLastPathComponent().path == alternate.resolvingSymlinksInPath().path)
+        #expect(try RecordingQuality.read(in: saved) != nil)
+        #expect(try Data(contentsOf: existing) == Data([3]))
+        #expect(try Data(contentsOf: before) == Data([4]))
+        #expect(!RecordingRecovery.isPending(in: f.folder))
+        #expect(try fm.contentsOfDirectory(atPath: alternate.path).count == 2)
+        #expect(try await RecordingStore.duration(saved.appendingPathComponent("전체.m4a")) > 1.2)
+    }
+
+    @Test func failedAlternateRecoveryShowsErrorAndPreservesOriginal() async throws {
+        let f = try RecoveryFixture()
+        defer { f.clean() }
+        try f.writeBoth()
+        let alternate = f.root.appendingPathComponent("다른 위치", isDirectory: true)
+        try FileManager.default.createDirectory(at: alternate, withIntermediateDirectories: false)
+        let source = f.journal.appendingPathComponent("시스템.pcm")
+        let invalid = Data(repeating: 0, count: 100)
+        try invalid.write(to: source)
+        let result = await RecordingRecovery.recover(in: [f.root])
+        let roots: Set<URL> = [f.root.resolvingSymlinksInPath().standardizedFileURL]
+        let shelf = await RecoveryShelf.scan(roots: roots)
+        let entry = try #require(shelf.entries.first)
+        #expect(result.failures[entry.folder]?.contains("손상") == true)
+        await #expect(throws: RecordingError.self) { try await shelf.perform(entry, to: alternate, roots: roots) }
+        #expect(try Data(contentsOf: source) == invalid)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: alternate.path).isEmpty)
+    }
+
+    @Test func shelfIgnoresSymlinksAndRejectsExternalPCM() async throws {
+        let f = try RecoveryFixture()
+        defer { f.clean() }
+        let fm = FileManager.default
+        try f.writeBoth()
+        let link = f.root.appendingPathComponent("별칭")
+        try fm.createSymbolicLink(at: link, withDestinationURL: f.folder)
+        let roots: Set<URL> = [f.root.resolvingSymlinksInPath().standardizedFileURL]
+        #expect(await RecoveryShelf.scan(roots: roots).entries.count == 1)
+        let external = f.root.appendingPathComponent("시스템.pcm")
+        let source = f.journal.appendingPathComponent("시스템.pcm")
+        try fm.moveItem(at: source, to: external)
+        try fm.createSymbolicLink(at: source, withDestinationURL: external)
+        let shelf = await RecoveryShelf.scan(roots: roots)
+        #expect(shelf.entries.isEmpty)
+        #expect(shelf.warnings.count == 1)
+        #expect(await RecordingRecovery.recover(in: [f.root]).folders.isEmpty)
+        #expect(RecordingRecovery.isPending(in: f.folder))
+        #expect(fm.fileExists(atPath: external.path))
+    }
+
     @Test func previousEditAndRecoveredOriginalStaySeparate() async throws {
         let f = try RecoveryFixture()
         defer { f.clean() }

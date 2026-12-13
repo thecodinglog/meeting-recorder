@@ -2,6 +2,22 @@ import AppKit
 import SwiftUI
 import Combine
 
+/// 다른 녹음의 작업이 끝나도 현재 문서의 검색 결과와 진행 중인 발화 분석을 유지한다.
+struct TranscriptPlaybackInput: Equatable {
+    let revision: UUID
+    let folder: URL
+    let editID: UUID?
+    let offset: Double
+    let duration: Double
+    let minutes: URL?
+
+    func needsReload(from previous: Self, changedFolders: Set<URL>?) -> Bool {
+        folder != previous.folder || editID != previous.editID || offset != previous.offset ||
+        duration != previous.duration || minutes != previous.minutes ||
+        (revision != previous.revision && changedFolders?.contains(folder) != false)
+    }
+}
+
 struct TranscriptPlaybackView: View {
     @ObservedObject var library: RecordingLibrary
     @ObservedObject var notes: MeetingNotesModel
@@ -32,15 +48,16 @@ private struct TranscriptReader: View {
     @State private var error: String?
     @State private var editor: TranscriptEditTarget?
     @State private var original: URL?
+    @State private var loadGeneration = UUID()
 
     private var minutes: URL? { showMinutes || notes.document == nil ? notes.minutesURL : nil }
     private var names: [String: String] {
         Dictionary(notes.profiles.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
     }
-    private struct LoadKey: Equatable {
-        let revision: UUID
-        let duration: Double
-        let minutes: URL?
+    private var input: TranscriptPlaybackInput {
+        TranscriptPlaybackInput(revision: library.documentRevision, folder: recording.folder,
+                                editID: recording.editID, offset: recording.mainOffset,
+                                duration: library.duration, minutes: minutes)
     }
     private struct Filter: Equatable {
         let index: UUID?
@@ -53,8 +70,13 @@ private struct TranscriptReader: View {
         DisclosureGroup(isExpanded: $expanded) {
             if expanded {
                 contents
-                    .task(id: LoadKey(revision: library.documentRevision, duration: library.duration, minutes: minutes),
-                          priority: .utility) {
+                    .onChange(of: input) { previous, current in
+                        let changes = library.documentChanges(since: previous.revision, includingMemos: false)
+                        if current.needsReload(from: previous, changedFolders: changes) {
+                            loadGeneration = UUID()
+                        }
+                    }
+                    .task(id: loadGeneration, priority: .utility) {
                         await load()
                     }
                     .task(id: Filter(index: index?.id, query: query, speaker: speaker, names: names), priority: .utility) {
@@ -148,13 +170,13 @@ private struct TranscriptReader: View {
         results = []
         loading = true
         error = nil
-        speaker = ""
         let originalURL = recording.folder.appendingPathComponent(MeetingDocuments.originalTextName)
         original = FileManager.default.fileExists(atPath: originalURL.path) ? originalURL : nil
         do {
             let loaded = try await TranscriptPlayback.load(segments: notes.document?.segments ?? [],
                 minutesURL: minutes, offset: recording.mainOffset, duration: library.duration)
             try Task.checkCancellation()
+            if !speaker.isEmpty, !loaded.speakers.contains(speaker) { speaker = "" }
             index = loaded
         } catch {
             guard !Task.isCancelled else { return }

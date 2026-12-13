@@ -60,6 +60,13 @@ actor RecordingSearchIndex {
             guard let text = try? String(contentsOf: stamp.url, encoding: .utf8) else { return nil }
             return Self(stamp: stamp, field: SearchField(text))
         }
+
+        static func memo(_ stamp: FileStamp?, previous: Self?) -> Self? {
+            guard let stamp else { return nil }
+            if previous?.stamp == stamp { return previous }
+            guard let memo = try? MeetingMemo.load(in: stamp.url.deletingLastPathComponent()), !memo.isEmpty else { return nil }
+            return Self(stamp: stamp, field: SearchField(memo.searchText))
+        }
     }
 
     private struct Entry {
@@ -67,8 +74,12 @@ actor RecordingSearchIndex {
         let name: SearchField
         let transcript: Document?
         let minutes: Document?
+        let memo: Document?
         let revision: UUID
-        var documentBytes: Int { (transcript?.stamp.size ?? 0) + (minutes?.stamp.size ?? 0) }
+        var documentBytes: Int {
+            let documents = (transcript?.stamp.size ?? 0) + (minutes?.stamp.size ?? 0)
+            return documents + (memo?.stamp.size ?? 0)
+        }
 
         init(_ item: SavedRecording, previous: Self?, revision: UUID) {
             recording = item
@@ -92,6 +103,7 @@ actor RecordingSearchIndex {
             transcript = Document.load(stamp(MeetingDocuments.transcriptName) ?? stamp(MeetingDocuments.legacyTranscriptName),
                                        previous: previous?.transcript)
             minutes = Document.load(stamp(MeetingDocuments.minutesName), previous: previous?.minutes)
+            memo = Document.memo(stamp(MeetingMemo.fileName), previous: previous?.memo)
         }
     }
 
@@ -137,8 +149,9 @@ actor RecordingSearchIndex {
             var best = 0
             var source = ""
             for (field, label, bonus) in [(Optional(entry.name), "녹음 이름·날짜", 2),
-                                          (entry.transcript?.field, "전사", 0),
-                                          (entry.minutes?.field, "회의록", 1)] {
+                                          (entry.memo?.field, "메모·태그", 1),
+                                          (entry.minutes?.field, "회의록", 1),
+                                          (entry.transcript?.field, "전사", 0)] {
                 guard best < 100 + bonus, let field,
                       let score = try matcher.score(field) else { continue }
                 if score + bonus > best {

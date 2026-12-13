@@ -16,13 +16,13 @@ final class RecordingLibrary: ObservableObject {
     @Published private(set) var minutesFolders: Set<URL> = []
     private(set) var transcriptByFolder: [URL: URL] = [:]
     @Published private(set) var documentRevision = UUID()
-    private var revisions: [(previous: UUID, folder: URL)] = []
+    private var revisions: [(previous: UUID, folder: URL, memoOnly: Bool)] = []
 
     /// 연속 갱신은 한 번에 반영한다. 전체 갱신 또는 오래된 버전은 파일 상태를 다시 확인한다.
-    func documentChanges(since revision: UUID) -> Set<URL>? {
+    func documentChanges(since revision: UUID, includingMemos: Bool = true) -> Set<URL>? {
         if revision == documentRevision { return [] }
         guard let index = revisions.firstIndex(where: { $0.previous == revision }) else { return nil }
-        return Set(revisions[index...].map(\.folder))
+        return Set(revisions[index...].compactMap { includingMemos || !$0.memoOnly ? $0.folder : nil })
     }
     private var completedTranscripts: Set<URL> = []
     var isBrowsingRecordings = false
@@ -72,12 +72,14 @@ final class RecordingLibrary: ObservableObject {
     @Published private(set) var quality: RecordingQuality?
     @Published var playbackRate: Float = 1 {
         didSet {
-            if isPlaying, speakerSample == nil, previewEnd == nil { player?.rate = playbackRate }
+            if isPlaying, speakerSample == nil, previewEnd == nil, !startingRange { player?.rate = playbackRate }
         }
     }
     @Published var skipSilence = false
     private var silence = PlaybackSilence()
     @Published private(set) var bookmarks: [RecordingBookmark] = []
+    @Published private(set) var ranges: [RecordingRange] = []
+    @Published private(set) var repeatingRange: RecordingRange?
     @Published private(set) var isLoadingWaveform = false
     var onChange: ((SavedRecording, SavedRecording) -> Void)?
     var beforeFolderChange: (() throws -> Void)?
@@ -100,16 +102,25 @@ final class RecordingLibrary: ObservableObject {
     private var resumeAfterScrubbing = false
     private var resumePreviewEnd: Double?
     private let playbackMuted: Bool
+    private let waveformCache: WaveformCache?
+    private var history: PlaybackHistory
+    private var startingRange = false
+    private var termination: AnyCancellable?
 
-    init(baseFolder: URL, folders: [URL]? = nil, automaticMaintenance: Bool = true, playbackMuted: Bool = false) {
+    init(baseFolder: URL, folders: [URL]? = nil, automaticMaintenance: Bool = true, playbackMuted: Bool = false,
+         resumeDefaults: UserDefaults? = nil) {
         self.baseFolder = baseFolder.resolvingSymlinksInPath().standardizedFileURL
         self.playbackMuted = playbackMuted
+        waveformCache = automaticMaintenance ? .standard : nil
+        history = PlaybackHistory(defaults: resumeDefaults ?? (automaticMaintenance && !LaunchMode.isCheck ? .standard : nil))
         stores = [:]
         for root in folders ?? [baseFolder] {
             let root = root.resolvingSymlinksInPath().standardizedFileURL
             stores[root] = RecordingStore(baseFolder: root)
         }
         guard automaticMaintenance else { return }
+        termination = NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.history.flush() }
         Task { await refresh(); await cleanup() }
         // 앱을 종료한 동안 만료된 ZIP은 다음 실행 때 정리한다.
         let timer = Timer(timeInterval: 6 * 60 * 60, repeats: true) { [weak self] _ in
@@ -196,8 +207,14 @@ final class RecordingLibrary: ObservableObject {
             remaining.insert(transcript, at: insertion)
             transcripts = remaining
         }
+        documentDidChange(in: folder)
+    }
+
+    func memoDidChange(in folder: URL) { documentDidChange(in: folder, memoOnly: true) }
+
+    private func documentDidChange(in folder: URL, memoOnly: Bool = false) {
         if revisions.count == 64 { revisions.removeFirst() }
-        revisions.append((documentRevision, folder))
+        revisions.append((documentRevision, folder, memoOnly))
         documentRevision = UUID()
     }
 
@@ -236,6 +253,8 @@ final class RecordingLibrary: ObservableObject {
             let length = metadata.duration
             canCreateCompactAudio = metadata.canCreateCompactAudio
             duration = length
+            do { ranges = try RecordingRanges.read(in: item.folder).compactMap { $0.playable(in: length) } }
+            catch { message = "중요 구간을 열지 못했습니다. \(error.localizedDescription)" }
             trimStart = 0
             trimEnd = length
             let player = AVPlayer(url: item.audio)
@@ -243,24 +262,39 @@ final class RecordingLibrary: ObservableObject {
             player.isMuted = playbackMuted
             player.automaticallyWaitsToMinimizeStalling = false
             self.player = player
+            let resume = history.open(item, duration: length)
+            if resume > 0 { seekPlayer(to: resume) }
             observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) {
                 [weak self, weak player] time in
                 Task { @MainActor in
-                    guard let self, self.player === player, !self.isPreparingSample else { return }
-                    if !self.scrubbing { self.position = min(max(time.seconds.isFinite ? time.seconds : 0, 0), self.duration) }
+                    guard let self, self.player === player, self.isPlaying, !self.isPreparingSample,
+                          !self.scrubbing, !self.startingRange, time.seconds.isFinite else { return }
+                    self.position = min(max(time.seconds, 0), self.duration)
+                    if self.repeatingRange != nil { return }
                     if let end = self.previewEnd, time.seconds >= end {
                         self.pause()
-                        self.seek(to: end)
-                    } else if self.isPlaying, self.skipSilence, self.previewEnd == nil, !self.scrubbing,
-                              let target = self.silence.target(at: time.seconds) {
-                        self.seek(to: target)
+                        self.seekPlayer(to: end)
+                    } else if self.previewEnd == nil {
+                        self.history.update(self.position, duration: self.duration)
+                        if self.skipSilence, let target = self.silence.target(at: time.seconds) {
+                            self.seek(to: target)
+                        }
                     }
                 }
             }
             endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
                                                                  object: player.currentItem, queue: .main) { [weak self, weak player] _ in
                 Task { @MainActor in
-                    guard let self, self.player === player, !self.isPreparingSample else { return }
+                    guard let self, let player, self.player === player, self.isPlaying,
+                          !self.isPreparingSample, !self.startingRange else { return }
+                    if let range = self.repeatingRange {
+                        self.startRange(range, player: player)
+                        return
+                    }
+                    if self.previewEnd == nil {
+                        self.position = self.duration
+                        self.history.update(0, duration: self.duration)
+                    }
                     self.pause()
                 }
             }
@@ -287,8 +321,8 @@ final class RecordingLibrary: ObservableObject {
 
     private func startWaveform(_ item: SavedRecording, duration: Double, generation: UUID) {
         isLoadingWaveform = true
-        waveformTask = Task { [weak self] in
-            let analysis = try? await RecordingWaveform.analyze(item.audio, duration: duration)
+        waveformTask = Task { [weak self, waveformCache] in
+            let analysis = try? await RecordingWaveform.analyze(item, duration: duration, cache: waveformCache)
             guard !Task.isCancelled, let self, self.selectionGeneration == generation else { return }
             self.silence = analysis?.silence ?? PlaybackSilence()
             self.waveform = analysis?.peaks ?? []
@@ -309,15 +343,21 @@ final class RecordingLibrary: ObservableObject {
     func playDiagnostic(at start: Double) {
         guard !isBusy, let player, duration > 0 else { return }
         pause()
-        seek(to: max(0, start - 2))
+        seekPlayer(to: max(0, start - 2))
         previewEnd = duration
         player.playImmediately(atRate: 1)
         isPlaying = true
     }
 
     func pause() {
+        history.flush()
         sampleRequest = UUID()
         player?.pause()
+        if repeatingRange != nil {
+            player?.currentItem?.forwardPlaybackEndTime = .invalid
+            repeatingRange = nil
+            startingRange = false
+        }
         isPlaying = false
         isPreparingSample = false
         previewEnd = nil
@@ -325,8 +365,14 @@ final class RecordingLibrary: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        guard let player, duration > 0 else { return }
-        if speakerSample != nil { pause() }
+        guard player != nil, duration > 0, seconds.isFinite else { return }
+        if speakerSample != nil || repeatingRange != nil { pause() }
+        seekPlayer(to: seconds)
+        if previewEnd == nil { history.update(position, duration: duration) }
+    }
+
+    private func seekPlayer(to seconds: Double) {
+        guard let player, duration > 0, seconds.isFinite else { return }
         position = min(max(seconds, 0), duration)
         player.seek(to: CMTime(seconds: position, preferredTimescale: 48_000),
                     toleranceBefore: .zero, toleranceAfter: .zero)
@@ -340,13 +386,14 @@ final class RecordingLibrary: ObservableObject {
     func scrubbingChanged(_ editing: Bool) {
         if editing {
             // 화자 미리듣기 중 직접 탐색하면 해당 샘플 재생을 끝낸다.
-            resumeAfterScrubbing = isPlaying && speakerSample == nil
+            resumeAfterScrubbing = isPlaying && speakerSample == nil && repeatingRange == nil
             resumePreviewEnd = previewEnd
             pause()
             scrubbing = true
         } else {
             scrubbing = false
-            seek(to: position)
+            if resumePreviewEnd != nil { seekPlayer(to: position) }
+            else { seek(to: position) }
             if resumeAfterScrubbing, resumePreviewEnd == nil || position < resumePreviewEnd! {
                 previewEnd = resumePreviewEnd
                 player?.playImmediately(atRate: previewEnd == nil ? playbackRate : 1)
@@ -361,7 +408,7 @@ final class RecordingLibrary: ObservableObject {
         guard validTrim, let player else { return }
         pause()
         let start = fromCurrent && position >= trimStart && position < trimEnd - 0.05 ? position : trimStart
-        seek(to: start)
+        seekPlayer(to: start)
         previewEnd = trimEnd
         player.play()
         isPlaying = true
@@ -394,6 +441,48 @@ final class RecordingLibrary: ObservableObject {
                 self.isPlaying = true
             }
         }
+    }
+
+    func playRange(_ range: RecordingRange) {
+        guard !isBusy, !isLoading, let player, let range = range.playable(in: duration) else { return }
+        pause()
+        repeatingRange = range
+        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: range.end, preferredTimescale: 48_000)
+        isPlaying = true
+        startRange(range, player: player)
+    }
+
+    // AVPlayer가 B에서 정지할 때만 A로 이동한다. 반복용 고빈도 타이머가 필요 없다.
+    private func startRange(_ range: RecordingRange, player: AVPlayer) {
+        startingRange = true
+        position = range.start
+        let request = UUID()
+        sampleRequest = request
+        player.seek(to: CMTime(seconds: range.start, preferredTimescale: 48_000),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
+            Task { @MainActor in
+                guard let self, let player, self.player === player, self.sampleRequest == request,
+                      self.repeatingRange == range else { return }
+                guard finished else { self.pause(); return }
+                self.startingRange = false
+                player.playImmediately(atRate: self.playbackRate)
+            }
+        }
+    }
+
+    @discardableResult
+    func saveRange(_ range: RecordingRange, removing: Bool = false) -> Bool {
+        guard let selected, canModify(selected), !isBusy, !isLoading else { return false }
+        do {
+            guard !RecordingRecovery.isPending(in: selected.folder),
+                  try RecordingStore.recording(in: selected.folder) == selected else {
+                throw RecordingError.invalid("복구를 마치고 녹음 목록을 새로 고친 뒤 다시 시도하세요.")
+            }
+            ranges = try RecordingRanges.updating(range, removing: removing, in: selected.folder, duration: duration)
+                .compactMap { $0.playable(in: duration) }
+            if repeatingRange?.id == range.id { pause() }
+            return true
+        } catch { message = error.localizedDescription; return false }
     }
 
     var validTrim: Bool {
@@ -499,12 +588,12 @@ final class RecordingLibrary: ObservableObject {
             isBusy = false
             onChange?(original, updated)
             await refresh(select: updated.folder)
-            seek(to: previous)
+            seekPlayer(to: previous)
             message = "녹음 폴더와 전체 파일의 이름을 바꿨습니다."
         } catch {
             isBusy = false
             await select(original)
-            seek(to: previous)
+            seekPlayer(to: previous)
             message = error.localizedDescription
         }
     }
@@ -567,11 +656,43 @@ final class RecordingLibrary: ObservableObject {
         guard !isBusy, selected == recording, canModify(recording), activeRecordingFolder == nil else { return }
         isBusy = true
         defer { isBusy = false }
-        guard let destination = format.chooseDestination(for: recording) else { return }
         do {
+            try beforeFolderChange?()
+            let freshness = await MeetingMinutesFreshness.check(recording)
+            if let warning = freshness.warning {
+                let alert = NSAlert()
+                alert.messageText = freshness.title
+                alert.informativeText = "\(warning) 저장된 회의록을 그대로 내보낼까요?"
+                alert.addButton(withTitle: "취소")
+                alert.addButton(withTitle: "그대로 내보내기")
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+            }
+            guard let destination = format.chooseDestination(for: recording) else { return }
             try await format.write(recording, to: destination, roots: storageRoots)
             message = "회의록을 저장했습니다. \(destination.path)"
         } catch { message = error.localizedDescription }
+    }
+
+    func recover(_ entry: RecoveryShelf.Entry, from shelf: RecoveryShelf, to target: URL?) async throws -> URL {
+        guard !isBusy, !isLoading, activeRecordingFolder == nil else { throw RecoveryShelf.changed }
+        try beforeFolderChange?()
+        isBusy = true
+        let affected = selected?.folder == entry.folder
+        if affected { unload() }
+        do {
+            let folder = try await shelf.perform(entry, to: target, roots: storageRoots)
+            if let original = entry.recording, let updated = try? RecordingStore.recording(in: folder) {
+                onChange?(original, updated)
+            }
+            isBusy = false
+            let managed = storageRoots.contains { $0.path == folder.deletingLastPathComponent().path }
+            await refresh(select: managed && (affected || !isPlaying) ? folder : nil)
+            return folder
+        } catch {
+            isBusy = false
+            await refresh()
+            throw error
+        }
     }
 
     func cleanStorage(_ entries: [RecordingSpace.Entry]) async throws {
@@ -605,6 +726,7 @@ final class RecordingLibrary: ObservableObject {
 
     private func unload() {
         pause()
+        history.close()
         selectionGeneration = UUID()
         waveformTask?.cancel()
         waveformTask = nil
@@ -612,6 +734,7 @@ final class RecordingLibrary: ObservableObject {
         silence = PlaybackSilence()
         quality = nil
         bookmarks = []
+        ranges = []
         isLoadingWaveform = false
         if let observer { player?.removeTimeObserver(observer) }
         observer = nil

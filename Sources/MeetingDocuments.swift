@@ -169,6 +169,8 @@ enum MeetingDocuments {
         let model: String
         let createdAt: Date
         var privacy: MeetingPrivacyStatus?
+        var transcriptFingerprint: String?
+        var speakerFingerprint: String?
 
         var summary: String {
             let source = MeetingLLMProvider(rawValue: provider)?.title ?? "AI 정보 없음"
@@ -227,12 +229,22 @@ enum MeetingDocuments {
         return SHA256.hash(data: Data(content.text(profiles: profiles).utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func profiles(for document: TranscriptDocument, in folder: URL) -> [SpeakerProfile] {
-        let saved = (try? RecordingInfo.readMetadata(folder.appendingPathComponent(speakersName)))
-            .flatMap { try? JSONDecoder().decode(SpeakerAssignments.self, from: $0) }
+    static func profiles(for document: TranscriptDocument, in folder: URL, transcriptFingerprint: String? = nil) -> [SpeakerProfile] {
+        (try? readProfiles(for: document, in: folder, transcriptFingerprint: transcriptFingerprint))
+            ?? document.speakerIDs.map { SpeakerProfile(id: $0) }
+    }
+
+    static func readProfiles(for document: TranscriptDocument, in folder: URL, transcriptFingerprint: String?) throws -> [SpeakerProfile] {
+        let file = folder.appendingPathComponent(speakersName)
+        var saved: SpeakerAssignments?
+        if FileManager.default.fileExists(atPath: file.path) {
+            do { saved = try JSONDecoder().decode(SpeakerAssignments.self, from: RecordingInfo.readMetadata(file)) }
+            catch { throw RecordingError.invalid("저장된 화자 정보를 읽지 못했습니다. 이름과 역할을 확인하세요.") }
+        }
         // 화자 번호는 재전사 때 달라질 수 있으므로 이전 이름을 임의로 붙이지 않는다.
         let previous = saved.flatMap {
-            $0.fingerprint == document.priorSpeakerFingerprint || $0.fingerprint == fingerprint(document) ? $0.profiles : nil
+            $0.fingerprint == document.priorSpeakerFingerprint || $0.fingerprint == (transcriptFingerprint ?? fingerprint(document))
+                ? $0.profiles : nil
         } ?? []
         let byID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return document.speakerIDs.map { byID[$0] ?? SpeakerProfile(id: $0) }
@@ -246,6 +258,6 @@ enum MeetingDocuments {
     static func minutesAreCurrent(document: TranscriptDocument, profiles: [SpeakerProfile], in folder: URL) -> Bool {
         guard let data = try? RecordingInfo.readMetadata(folder.appendingPathComponent(metadataName)),
               let metadata = try? JSONDecoder().decode(MinutesMetadata.self, from: data) else { return false }
-        return metadata.fingerprint == fingerprint(document, profiles: profiles)
+        return MeetingMinutesFreshness.reference(metadata, document: document, profiles: profiles).status(for: profiles) == .current
     }
 }

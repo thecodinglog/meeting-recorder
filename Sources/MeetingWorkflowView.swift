@@ -129,9 +129,13 @@ struct MeetingWorkflowView: View {
                 }
                 if generating {
                     ProgressView(recorder.transcriptionQueue.progress).progressViewStyle(.linear)
-                } else if notes.minutesURL != nil, !notes.isCurrent {
-                    Text("전사 또는 화자 정보가 바뀌었습니다. 최신 정보로 회의록을 다시 작성하세요.")
-                        .font(.caption).foregroundStyle(.orange)
+                } else if notes.minutesURL != nil {
+                    Label(notes.freshness.title, systemImage: notes.isCurrent ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.callout.bold()).foregroundStyle(notes.isCurrent ? Color.green : Color.orange)
+                    if let warning = notes.freshness.warning {
+                        Text("\(warning) 전사와 화자를 확인한 뒤 회의록을 다시 작성할 수 있습니다.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 MeetingHistoryButtons(library: library, notes: notes, recording: recording)
                 if let error = notes.error { Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled) }

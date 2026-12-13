@@ -6,6 +6,7 @@ struct MeetingComparison {
     let content: String
     let pages: [String]
     let folders: [URL]
+    let warnings: [String]
     private let privacy: MeetingPrivacyStatus
 
     static func prepare(previous: SavedRecording, current: SavedRecording, rules: MeetingPrivacy) async throws -> Self {
@@ -17,7 +18,11 @@ struct MeetingComparison {
         guard previous.createdAt <= current.createdAt else { throw RecordingError.invalid("이전 회의와 이번 회의의 순서를 확인하세요.") }
         var profiles: [SpeakerProfile] = []
         var texts: [String] = []
-        for recording in [previous, current] {
+        var warnings: [String] = []
+        for (label, recording) in [("이전 회의", previous), ("이번 회의", current)] {
+            if let warning = await MeetingMinutesFreshness.check(recording).warning {
+                warnings.append("\(label) · \(warning)")
+            }
             try Task.checkCancellation()
             let folder = recording.folder
             let document = try RecordingInfo.readMetadata(folder.appendingPathComponent(MeetingDocuments.minutesName))
@@ -43,7 +48,8 @@ struct MeetingComparison {
             throw RecordingError.invalid("두 회의록의 합계가 96 KiB를 넘습니다. 더 짧은 회의록을 선택하세요.")
         }
         return Self(content: content, pages: MeetingLLM.chunks(content, limit: 6_000),
-                    folders: [previous.folder, current.folder], privacy: masked == texts ? .reviewed : .masked)
+                    folders: [previous.folder, current.folder], warnings: warnings,
+                    privacy: masked == texts ? .reviewed : .masked)
     }
 
     var prompt: String {
@@ -86,6 +92,7 @@ struct MeetingComparisonView: View {
     @State private var error: String?
     @State private var work: Task<Void, Never>?
     @State private var copied = false
+    @State private var confirmStale = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -114,6 +121,12 @@ struct MeetingComparisonView: View {
                     MeetingPrivacyControls(rules: $rules)
                 }.disabled(work != nil)
                 if let preview {
+                    if !preview.warnings.isEmpty {
+                        Label(preview.warnings.joined(separator: "\n"), systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(.orange)
+                        Text("이전 이름이 남아 있으면 가릴 표현에 추가한 뒤 미리보기를 다시 확인하세요.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     MeetingPreviewPages(pages: preview.pages)
                 } else {
                     Text("회의 제목과 날짜, 저장된 회의록, 앱에서 완료 표시한 작업을 먼저 확인합니다. 전사를 수정했다면 두 회의록을 최신 상태로 갱신하세요.")
@@ -130,13 +143,21 @@ struct MeetingComparisonView: View {
                     Spacer()
                     Button("전송 내용 미리보기") { prepare() }
                         .disabled(work != nil || previous == nil || current == nil)
-                    Button("확인한 사본으로 비교") { compare() }.buttonStyle(.borderedProminent)
+                    Button("확인한 사본으로 비교") {
+                        if preview?.warnings.isEmpty == true { compare() } else { confirmStale = true }
+                    }.buttonStyle(.borderedProminent)
                         .disabled(work != nil || preview == nil || !recorder.canAddTranscriptions)
                 }
             }
         }
         .padding(22).frame(minWidth: 700, idealWidth: 780, minHeight: 580, idealHeight: 660)
         .interactiveDismissDisabled(work != nil)
+        .alert("저장된 회의록으로 비교할까요?", isPresented: $confirmStale) {
+            Button("취소", role: .cancel) {}
+            Button("확인한 사본으로 비교") { compare() }
+        } message: {
+            Text(preview?.warnings.joined(separator: "\n") ?? "")
+        }
         .onChange(of: previous) { clear() }
         .onChange(of: current) { clear() }
         .onChange(of: rules) { clear() }
@@ -157,6 +178,7 @@ struct MeetingComparisonView: View {
     private func clear() {
         work?.cancel()
         preview = nil
+        confirmStale = false
         error = nil
     }
 
@@ -169,6 +191,7 @@ struct MeetingComparisonView: View {
         work = Task {
             defer { work = nil }
             do {
+                if notes.folder == older.folder || notes.folder == newer.folder { try notes.persistProfileChanges() }
                 let data = try await MeetingComparison.prepare(previous: older, current: newer, rules: rules)
                 try Task.checkCancellation()
                 preview = data

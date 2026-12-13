@@ -2,19 +2,24 @@ import Accelerate
 import AVFoundation
 
 struct PlaybackSilence: Sendable {
+    static let rangeLimit = 4_096
     private(set) var ranges: [Range<Double>] = []
     private var start: Double?
     private var end = 0.0
 
+    init(ranges: [Range<Double>] = []) {
+        self.ranges = ranges
+    }
+
     mutating func observe(start time: Double, end finish: Double, peak: Float) {
-        guard time.isFinite, finish.isFinite, finish > time, ranges.count < 4_096 else { return }
+        guard time.isFinite, finish.isFinite, finish > time, ranges.count < Self.rangeLimit else { return }
         if time > end + 0.05 || peak > 0.003 { close() }
         if peak <= 0.003, start == nil { start = time }
         end = finish
     }
 
     mutating func close() {
-        if let start, end - start >= 2, ranges.count < 4_096 {
+        if let start, end - start >= 2, ranges.count < Self.rangeLimit {
             ranges.append((start + 0.25)..<(end - 0.25))
         }
         start = nil
@@ -40,6 +45,15 @@ enum RecordingWaveform {
     /// 파일 전체를 메모리에 올리지 않고 일정한 수의 최대 진폭으로 축약한다.
     static func load(_ url: URL, duration: Double, bins: Int = 900) async throws -> [Float] {
         try await analyze(url, duration: duration, bins: bins).peaks
+    }
+
+    /// 목록에서 파형을 요청한 녹음만 캐시한다. 파일을 직접 읽는 호출은 캐시를 거치지 않는다.
+    static func analyze(_ recording: SavedRecording, duration: Double, bins: Int = 900,
+                        cache: WaveformCache? = .standard) async throws -> Analysis {
+        guard let cache else { return try await analyze(recording.audio, duration: duration, bins: bins) }
+        return try await cache.resolve(recording, duration: duration, bins: bins) {
+            try await analyze(recording.audio, duration: duration, bins: bins)
+        }
     }
 
     static func analyze(_ url: URL, duration: Double, bins: Int = 900) async throws -> Analysis {

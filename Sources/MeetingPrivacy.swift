@@ -161,7 +161,7 @@ struct MeetingReview: Sendable {
         try Task.checkCancellation()
         let document = try MeetingDocuments.load(in: folder, title: request.title)
         guard !document.segments.isEmpty else { throw RecordingError.invalid("전사에 발화가 없습니다.") }
-        let profiles = MeetingDocuments.profiles(for: document, in: folder)
+        let profiles = try MeetingDocuments.readProfiles(for: document, in: folder, transcriptFingerprint: nil)
         let input = MeetingPayload(document: document, profiles: profiles, request: request.extraRequest)
         let masked = try input.masked(using: MeetingRedactor(rules, profiles: profiles))
         var ready = request

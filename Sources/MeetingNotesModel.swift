@@ -6,7 +6,9 @@ final class MeetingNotesModel: ObservableObject {
     @Published private(set) var document: TranscriptDocument?
     private(set) var samples: [String: Transcriber.Segment] = [:]
     @Published private(set) var folder: URL?
-    @Published var profiles: [SpeakerProfile] = [] { didSet { currentFingerprint = nil } }
+    @Published var profiles: [SpeakerProfile] = [] {
+        didSet { freshness = reference.status(for: profiles) }
+    }
     @Published var provider: MeetingLLMProvider = MeetingLLMProvider(rawValue: UserDefaults.standard.string(forKey: "minutes.provider") ?? "") ?? .codex {
         didSet { UserDefaults.standard.set(provider.rawValue, forKey: "minutes.provider") }
     }
@@ -62,33 +64,47 @@ final class MeetingNotesModel: ObservableObject {
     @Published private(set) var minutesURL: URL?
     private var savedProfiles: [SpeakerProfile] = []
     @Published private(set) var minutesMetadata: MeetingDocuments.MinutesMetadata?
-    private var currentFingerprint: String?
+    @Published private(set) var freshness = MeetingMinutesFreshness.unknown
+    private var reference = MeetingMinutesFreshness.Reference.unknown
+    private var transcriptFingerprint: String?
+    private var transcriptOutdated = false
+    private var speakerReadFailed = false
 
     var selectedStatus: MeetingLLMStatus? { statuses.first { $0.provider == provider } }
     var models: [MeetingModelOption] { provider == .codex ? codexModels : MeetingModels.claude }
     var model: String { provider == .codex ? codexModel : claudeModel }
-    var isCurrent: Bool {
-        guard minutesURL != nil, let document, let minutesMetadata else { return false }
-        if currentFingerprint == nil { currentFingerprint = MeetingDocuments.fingerprint(document, profiles: profiles) }
-        return currentFingerprint == minutesMetadata.fingerprint
-    }
+    var isCurrent: Bool { freshness == .current }
 
     func load(_ recording: SavedRecording?, persistChanges: Bool = true) {
         if persistChanges, recording?.folder != folder || recording?.transcriptOutdated != true { try? persistProfileChanges() }
         if folder != recording?.folder { extraRequest = ""; includeBookmarks = false; privacy.enabled = true }
         folder = recording?.folder
+        reference = .unknown
+        transcriptFingerprint = nil
+        transcriptOutdated = recording?.transcriptOutdated ?? false
+        speakerReadFailed = false
         document = nil; profiles = []; minutesURL = nil; error = nil; message = nil
         samples = [:]
         savedProfiles = []
         minutesMetadata = nil
         guard let recording else { return }
-        refreshMinutes(in: recording.folder)
+        defer { refreshMinutes(in: recording.folder) }
         guard MeetingDocuments.transcriptURL(in: recording.folder) != nil else { return }
         do {
             let loaded = try MeetingDocuments.load(in: recording.folder, title: recording.title)
             document = loaded
             samples = loaded.samples
-            profiles = MeetingDocuments.profiles(for: loaded, in: recording.folder)
+            if FileManager.default.fileExists(atPath: recording.folder.appendingPathComponent(MeetingDocuments.minutesName).path) {
+                transcriptFingerprint = MeetingDocuments.fingerprint(loaded)
+            }
+            do {
+                profiles = try MeetingDocuments.readProfiles(for: loaded, in: recording.folder,
+                                                            transcriptFingerprint: transcriptFingerprint)
+            } catch {
+                speakerReadFailed = true
+                profiles = loaded.speakerIDs.map { SpeakerProfile(id: $0) }
+                self.error = error.localizedDescription
+            }
             savedProfiles = profiles
         } catch { self.error = error.localizedDescription }
     }
@@ -111,12 +127,26 @@ final class MeetingNotesModel: ObservableObject {
         minutesURL = FileManager.default.fileExists(atPath: file.path) ? file : nil
         minutesMetadata = (try? RecordingInfo.readMetadata(updatedFolder.appendingPathComponent(MeetingDocuments.metadataName)))
             .flatMap { try? JSONDecoder().decode(MeetingDocuments.MinutesMetadata.self, from: $0) }
+        if minutesURL != nil, transcriptOutdated {
+            reference = .transcriptChanged
+        } else if minutesURL != nil, let minutesMetadata, let document, !speakerReadFailed {
+            if transcriptFingerprint == nil { transcriptFingerprint = MeetingDocuments.fingerprint(document) }
+            reference = MeetingMinutesFreshness.reference(minutesMetadata, document: document, profiles: savedProfiles,
+                                                          transcriptFingerprint: transcriptFingerprint)
+        } else {
+            reference = .unknown
+        }
+        freshness = reference.status(for: profiles)
     }
 
     func persistProfileChanges() throws {
         guard let document, let folder, savedProfiles != profiles else { return }
         try MeetingDocuments.saveProfiles(profiles, document: document, in: folder)
         savedProfiles = profiles
+        if speakerReadFailed {
+            speakerReadFailed = false
+            refreshMinutes(in: folder)
+        }
     }
 
     func saveProfiles() {
@@ -145,7 +175,8 @@ struct MeetingMinutesRequest {
              generator: Generator? = nil) async throws -> URL {
         let document = try MeetingDocuments.load(in: folder, title: title)
         guard !document.segments.isEmpty else { throw RecordingError.invalid("전사에 발화가 없습니다.") }
-        let profiles = MeetingDocuments.profiles(for: document, in: folder)
+        let transcript = MeetingDocuments.fingerprint(document)
+        let profiles = try MeetingDocuments.readProfiles(for: document, in: folder, transcriptFingerprint: transcript)
         let privacy: MeetingPrivacyStatus = review.map { $0.original == $0.approved ? .reviewed : .masked } ?? .original
         let log = MeetingTransmissionLog(folders: [folder], provider: provider, model: model, privacy: privacy)
         let text: String
@@ -168,7 +199,9 @@ struct MeetingMinutesRequest {
             throw RecordingError.invalid("AI가 빈 회의록을 반환했습니다.")
         }
         let metadata = MeetingDocuments.MinutesMetadata(fingerprint: MeetingDocuments.fingerprint(document, profiles: profiles),
-                                                       provider: provider.rawValue, model: model, createdAt: Date(), privacy: privacy)
+                                                       provider: provider.rawValue, model: model, createdAt: Date(), privacy: privacy,
+                                                       transcriptFingerprint: transcript,
+                                                       speakerFingerprint: MeetingMinutesFreshness.speakerFingerprint(profiles))
         return try MeetingMinutesHistory.save(text, metadata: metadata, in: folder)
     }
 }

@@ -6,6 +6,7 @@ struct MeetingProjectSearch: Sendable {
         case all = "전체"
         case decisions = "결정 사항"
         case tasks = "할 일"
+        case memo = "메모·태그"
         case minutes = "회의록"
         case transcript = "전사"
     }
@@ -66,6 +67,12 @@ struct MeetingProjectSearch: Sendable {
                 }
                 if scope == .all, let match = excerpt(phrase, in: entry.recording.title) {
                     return hit("녹음 제목", match)
+                }
+                if scope == .all || scope == .memo {
+                    do {
+                        let memo = try MeetingMemo.load(in: entry.id)
+                        if let match = excerpt(phrase, in: memo.searchText) { return hit(Scope.memo.rawValue, match) }
+                    } catch { result.skippedFiles += 1 }
                 }
                 guard current else { return nil }
                 if scope == .all || scope == .minutes, minutes.contains(entry.id),
