@@ -5,6 +5,8 @@ import SwiftUI
 struct MeetingComparison {
     let content: String
     let pages: [String]
+    let folders: [URL]
+    private let privacy: MeetingPrivacyStatus
 
     static func prepare(previous: SavedRecording, current: SavedRecording, rules: MeetingPrivacy) async throws -> Self {
         let project = try MeetingProject.load(in: previous.folder)
@@ -35,11 +37,13 @@ struct MeetingComparison {
             texts.append("\(recording.title) · \(date)\n\(minutes)\(status)")
         }
         let redactor = try MeetingRedactor(rules, profiles: profiles)
-        let content = try "이전 회의\n\(redactor.apply(texts[0]))\n\n이번 회의\n\(redactor.apply(texts[1]))"
+        let masked = try texts.map(redactor.apply)
+        let content = "이전 회의\n\(masked[0])\n\n이번 회의\n\(masked[1])"
         guard content.utf8.count <= 96 * 1_024 else {
             throw RecordingError.invalid("두 회의록의 합계가 96 KiB를 넘습니다. 더 짧은 회의록을 선택하세요.")
         }
-        return Self(content: content, pages: MeetingLLM.chunks(content, limit: 6_000))
+        return Self(content: content, pages: MeetingLLM.chunks(content, limit: 6_000),
+                    folders: [previous.folder, current.folder], privacy: masked == texts ? .reviewed : .masked)
     }
 
     var prompt: String {
@@ -62,7 +66,10 @@ struct MeetingComparison {
         let status = await MeetingLLM.status(provider)
         try Task.checkCancellation()
         guard status.ready, let executable = status.executable else { throw RecordingError.invalid(status.detail) }
-        return try await MeetingLLM.request(prompt, provider: provider, model: model, executable: executable)
+        let log = MeetingTransmissionLog(folders: folders, provider: provider, model: model, privacy: privacy)
+        return try await log.track(.comparison) {
+            try await MeetingLLM.request(prompt, provider: provider, model: model, executable: executable)
+        }
     }
 }
 
@@ -174,7 +181,7 @@ struct MeetingComparisonView: View {
     private func compare() {
         guard work == nil, let preview else { return }
         let queue = recorder.transcriptionQueue
-        guard queue.beginComparison() else {
+        guard queue.beginComparison(in: Set(preview.folders)) else {
             error = "작업 큐가 비고 녹음 저장과 자원 대기가 끝나면 다시 시도하세요."
             return
         }

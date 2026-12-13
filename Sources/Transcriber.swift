@@ -79,20 +79,29 @@ enum Transcriber {
     }
 
     static func transcribe(folder: URL, track: TranscriptionTrack = .full,
-                           speakerEngine: SpeakerEngine = .ecapa, maxSpeakers: Int? = nil) async throws -> URL {
+                           speakerEngine: SpeakerEngine = .ecapa, maxSpeakers: Int? = nil,
+                           checkpoint: URL? = nil,
+                           progress: @escaping @Sendable (String) async -> Void = { _ in }) async throws -> URL {
         guard let recording = try? RecordingStore.recording(in: folder) else {
             throw RecordingError.invalid("녹음 파일이 있는 개별 녹음 폴더를 선택하세요.")
         }
+        let input = try TranscriptionInput(file: recording.audio, recording: recording, track: track,
+                                           engine: speakerEngine, maxSpeakers: maxSpeakers)
         return try await recording.withTranscriptionAudio(track) { audio, offset in
             try await transcribe(file: audio, speakerEngine: speakerEngine, maxSpeakers: maxSpeakers,
-                                 recording: recording, track: track, offset: offset)
+                                 recording: recording, track: track, offset: offset, input: input,
+                                 checkpoint: checkpoint, progress: progress)
         }
     }
 
     /// 직접 고른 파일은 파일 이름으로, 녹음 폴더는 녹음 제목으로 전사를 저장한다.
     static func transcribe(file: URL, speakerEngine: SpeakerEngine = .ecapa, maxSpeakers: Int? = nil,
-                           recording: SavedRecording? = nil, track: TranscriptionTrack = .full, offset: Double = 0) async throws -> URL {
-        try await TranscriptionDiagnostics.run(source: recording?.folder ?? file) { diagnostic in
+                           recording: SavedRecording? = nil, track: TranscriptionTrack = .full, offset: Double = 0,
+                           input: TranscriptionInput? = nil, checkpoint: URL? = nil,
+                           progress: @escaping @Sendable (String) async -> Void = { _ in }) async throws -> URL {
+        let input = try input ?? TranscriptionInput(file: file, recording: recording, track: track,
+                                                    engine: speakerEngine, maxSpeakers: maxSpeakers)
+        let output = try await TranscriptionDiagnostics.run(source: recording?.folder ?? file) { diagnostic in
             for path in [whisperPath, modelPath] where !FileManager.default.fileExists(atPath: path) {
                 throw Failure.missing(path)
             }
@@ -100,15 +109,23 @@ enum Transcriber {
 
             let wav = work.appendingPathComponent("화자.wav")
             diagnostic.stage = "음성 추출 (\(file.lastPathComponent))"
+            await progress("전사할 음성 준비 중")
             try await RecordingAudio.writeMono(file, to: wav, sampleRate: 16_000)
-            var segments = try await runWhisper(wav, speaker: "화자", diagnostic: diagnostic)
+            try input.validate()
+            var segments = try await TranscriptionCheckpoint.recognize(wav: wav, input: input, offset: offset,
+                checkpoint: checkpoint, diagnostic: diagnostic, progress: progress) { audio in
+                try await runWhisper(audio, speaker: "화자", diagnostic: diagnostic)
+            }
+            try Task.checkCancellation()
             if canUse(speakerEngine), segments.count > 1 {
+                await progress("전체 화자 구분 중")
                 segments = await splitSpeakers(segments, wav: wav, name: "화자", diagnostic: diagnostic,
                                                maxSpeakers: maxSpeakers, engine: speakerEngine)
             }
 
             let lines = merge(segments)
             try Task.checkCancellation()
+            try input.validate()
             if let recording {
                 let document = TranscriptDocument(title: recording.title, segments: lines, warnings: diagnostic.warnings,
                                                   speakerEngine: canUse(speakerEngine) ? speakerEngine.title : "화자 구분 없음",
@@ -128,6 +145,11 @@ enum Transcriber {
             audioLog.info("파일 회의록 작성 완료: 발화 \(lines.count, privacy: .public)개")
             return output
         }
+        if let checkpoint, let attrs = try? FileManager.default.attributesOfItem(atPath: checkpoint.path),
+           attrs[.type] as? FileAttributeType == .typeRegular {
+            unlink(checkpoint.path)
+        }
+        return output
     }
 
     // MARK: - whisper
@@ -137,6 +159,9 @@ enum Transcriber {
         diagnostic.stage = "음성 인식 실행 (\(speaker))"
         let base = work.appendingPathComponent(speaker)
         let logURL = work.appendingPathComponent("\(speaker).log")
+        // 이번 구간에 결과가 없을 때 직전 구간의 JSON을 다시 읽지 않도록 한다.
+        let json = base.appendingPathExtension("json")
+        if FileManager.default.fileExists(atPath: json.path) { try FileManager.default.removeItem(at: json) }
 
         // -mc 0: 앞 구간 문장을 다음 구간의 힌트로 넘기지 않는다. 같은 문장을 수십 번 반복해 적는 오류가 사라지고
         // 2배 빨라진다(194초 음성 기준 40초 → 19초, 정답 대비 글자 오류 0%).
@@ -160,7 +185,6 @@ enum Transcriber {
         }
 
         diagnostic.stage = "음성 인식 결과 읽기 (\(speaker).json)"
-        let json = base.appendingPathExtension("json")
         guard (try json.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 16 * 1_024 * 1_024 else {
             throw RecordingError.invalid("전사 결과가 너무 큽니다. 녹음을 나누어 전사하세요.")
         }

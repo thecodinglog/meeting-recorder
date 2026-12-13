@@ -1,19 +1,58 @@
 import Accelerate
 import AVFoundation
 
+struct PlaybackSilence: Sendable {
+    private(set) var ranges: [Range<Double>] = []
+    private var start: Double?
+    private var end = 0.0
+
+    mutating func observe(start time: Double, end finish: Double, peak: Float) {
+        guard time.isFinite, finish.isFinite, finish > time, ranges.count < 4_096 else { return }
+        if time > end + 0.05 || peak > 0.003 { close() }
+        if peak <= 0.003, start == nil { start = time }
+        end = finish
+    }
+
+    mutating func close() {
+        if let start, end - start >= 2, ranges.count < 4_096 {
+            ranges.append((start + 0.25)..<(end - 0.25))
+        }
+        start = nil
+    }
+
+    func target(at time: Double) -> Double? {
+        var low = 0, high = ranges.count
+        while low < high {
+            let mid = (low + high) / 2
+            if ranges[mid].upperBound <= time { low = mid + 1 } else { high = mid }
+        }
+        guard low < ranges.count, ranges[low].contains(time) else { return nil }
+        return ranges[low].upperBound
+    }
+}
+
 enum RecordingWaveform {
+    struct Analysis: Sendable {
+        var peaks: [Float] = []
+        var silence = PlaybackSilence()
+    }
+
     /// 파일 전체를 메모리에 올리지 않고 일정한 수의 최대 진폭으로 축약한다.
     static func load(_ url: URL, duration: Double, bins: Int = 900) async throws -> [Float] {
+        try await analyze(url, duration: duration, bins: bins).peaks
+    }
+
+    static func analyze(_ url: URL, duration: Double, bins: Int = 900) async throws -> Analysis {
         let worker = Task.detached(priority: .utility) {
             try await read(url, duration: duration, bins: bins)
         }
         return try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
     }
 
-    private static func read(_ url: URL, duration: Double, bins: Int) async throws -> [Float] {
-        guard duration.isFinite, duration > 0, bins > 0 else { return [] }
+    private static func read(_ url: URL, duration: Double, bins: Int) async throws -> Analysis {
+        guard duration.isFinite, duration > 0, bins > 0 else { return Analysis() }
         let asset = AVURLAsset(url: url)
-        guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return [] }
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return Analysis() }
         try Task.checkCancellation()
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -21,11 +60,12 @@ enum RecordingWaveform {
             AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false,
         ])
         output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { return [] }
+        guard reader.canAdd(output) else { return Analysis() }
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? RecordingError.invalid("파형을 읽지 못했습니다.") }
         defer { reader.cancelReading() }
         var peaks = [Float](repeating: 0, count: bins)
+        var silence = PlaybackSilence()
         while try autoreleasepool(invoking: {
             try Task.checkCancellation()
             guard let sample = output.copyNextSampleBuffer() else { return false }
@@ -47,6 +87,10 @@ enum RecordingWaveform {
                         var peak: Float = 0
                         vDSP_maxmgv(samples.advanced(by: frame * channels), 1, &peak, vDSP_Length((next - frame) * channels))
                         peaks[bin] = max(peaks[bin], min(peak, 1))
+                        if buffers.count == 1 {
+                            silence.observe(start: seconds + Double(frame) / asbd.mSampleRate,
+                                            end: min(duration, seconds + Double(next) / asbd.mSampleRate), peak: peak)
+                        }
                         frame = next
                     }
                 }
@@ -55,7 +99,8 @@ enum RecordingWaveform {
         }) {}
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? RecordingError.invalid("파형을 끝까지 읽지 못했습니다.") }
-        return peaks
+        silence.close()
+        return Analysis(peaks: peaks, silence: silence)
     }
 }
 

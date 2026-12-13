@@ -116,6 +116,9 @@ struct RecordingsView: View {
                                         editingUnavailable: recorder.hasPendingWork(in: selected.folder),
                                         apply: { confirmTrim = true })
                         if !editing {
+                            if let quality = library.quality {
+                                RecordingQualityView(library: library, report: quality).id(selected.id)
+                            }
                             RecordingBookmarkList(library: library)
                                 .id(selected.id)
                                 .disabled(library.isBusy || recorder.hasPendingWork(in: selected.folder))

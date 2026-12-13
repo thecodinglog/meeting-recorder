@@ -4,6 +4,29 @@ import Testing
 
 @MainActor
 struct QueueJournalTests {
+    @Test func removeOnlyObsoleteCheckpoints() async throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let id = UUID()
+        let file = f.directory.appendingPathComponent("\(id.uuidString).checkpoint")
+        let orphan = f.directory.appendingPathComponent("\(UUID().uuidString).checkpoint")
+        let other = f.directory.appendingPathComponent("다른 작업.checkpoint")
+        do {
+            let store = try QueueJournal(directory: f.directory)
+            try store.save([.init(id: id, source: f.first, minutes: false, isFolder: true,
+                                  track: .full, engine: SpeakerEngine.ecapa.rawValue)])
+            for url in [file, orphan, other] { try Data([1]).write(to: url) }
+        }
+        let restored = TranscriptionQueue { $0.source }
+        restored.setSavingRecording(true)
+        await restored.restorePending(in: [f.root], directory: f.directory)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        #expect(!FileManager.default.fileExists(atPath: orphan.path))
+        restored.removeWaiting(id)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(FileManager.default.fileExists(atPath: other.path))
+    }
+
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("RestoreQueue-\(UUID().uuidString)", isDirectory: true)
@@ -149,12 +172,17 @@ struct QueueJournalTests {
         let f = try Fixture()
         defer { f.remove() }
         let queue = TranscriptionQueue { $0.source }
-        #expect(queue.beginComparison())
+        queue.canReadFolder = { $0 != f.first }
+        #expect(!queue.beginComparison(in: [f.first, f.second]))
+        queue.canReadFolder = nil
+        #expect(queue.beginComparison(in: [f.first, f.second]))
+        #expect(queue.comparisonFolders == [f.first, f.second])
         #expect(!queue.beginComparison())
         queue.enqueue([.init(source: f.first)])
         #expect(queue.waitingCount == 1)
         #expect(queue.current == nil)
         queue.endComparison()
+        #expect(queue.comparisonFolders.isEmpty)
         try await waitUntil { queue.completedCount == 1 }
         #expect(queue.beginComparison())
         var cancelled = false

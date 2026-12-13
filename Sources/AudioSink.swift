@@ -22,6 +22,7 @@ final class AudioSink: NSObject, @unchecked Sendable {
     private var inputFailure: Error?
     private var journal: RecordingJournal?
     private var verifiedTracks = Set<URL>()
+    private var quality = RecordingQualityMeter()
 
     // 마지막으로 읽어 간 뒤의 최대 소리 크기(0~1)
     private let levelLock = NSLock()
@@ -98,6 +99,8 @@ final class AudioSink: NSObject, @unchecked Sendable {
             let writer = isMicrophone ? microphone : system
             writer.append(sample)
             let level = Self.level(of: sample)
+            quality.observe(microphone: isMicrophone, start: sample.presentationTimeStamp.seconds,
+                            duration: Double(sample.numSamples) / 48_000, level: level, muted: silence)
             levelLock.withLock {
                 if isMicrophone { microphonePeak = max(microphonePeak, level) }
                 else { systemPeak = max(systemPeak, level) }
@@ -173,6 +176,10 @@ final class AudioSink: NSObject, @unchecked Sendable {
         }
         if errors.isEmpty { verifiedTracks = Set(tracks.map(\.url)) }
         return (tracks, errors)
+    }
+
+    func qualityReport(withMicrophone: Bool) -> RecordingQuality {
+        queue.sync { quality.report(withMicrophone: withMicrophone) }
     }
 
     /// 합본과 트랙 저장까지 성공한 뒤에만 복구 원본을 제거한다.

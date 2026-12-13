@@ -39,6 +39,7 @@ final class RecordingStorage: ObservableObject {
             folder = Self.defaultFolder
             folders = [Self.defaultFolder]
         }
+        if !isolated { folders = Self.unique(folders + [RecordingDestination.localRoot]) }
     }
 
     func use(_ proposed: URL) throws {

@@ -314,6 +314,9 @@ extension AudioCaptureTests {
         let result = await sink.finish()
         #expect(result.errors.isEmpty)
         #expect(result.tracks.count == 2)
+        let quality = sink.qualityReport(withMicrophone: true)
+        #expect(quality.interruptions == 0)
+        #expect(quality.events.isEmpty)
         for (name, channels) in RecordingJournal.names {
             let journal = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent(name + ".pcm")
             let journalBytes = try journal.resourceValues(forKeys: [.fileSizeKey]).fileSize

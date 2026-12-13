@@ -122,6 +122,8 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
     private var capture: AudioCapture?
     private var sink: AudioSink?
+    private var destination: RecordingDestination?
+    private static let protectedNotice = "이 Mac에 녹음 중입니다. 종료 후 선택한 저장 위치로 옮깁니다."
     private var timer: Timer?
     private var startedAt: Double?
     @Published private var pausedAt: Double?
@@ -259,7 +261,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     func transcribe(_ urls: [URL], track: TranscriptionTrack = .full, maxSpeakers: Int? = nil) {
-        guard canAddTranscriptions, prepareQueue() else { return }
+        guard canAddTranscriptions, prepareQueue(for: urls) else { return }
         enqueueTranscriptions(urls, track: track, maxSpeakers: maxSpeakers)
     }
 
@@ -279,6 +281,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
     func hasPendingWork(in folder: URL) -> Bool {
         let path = folder.path
+        if transcriptionQueue.comparisonFolders.contains(folder) { return true }
         if transcriptionQueue.processingFolder?.path == path { return true }
         return transcriptionQueue.items.contains { item in
             item.status.isPending && (item.source.path == path || item.source.path.hasPrefix(path + "/"))
@@ -291,12 +294,15 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
               libraryFolder: LaunchMode.isCheck ? nil : baseFolder, managedFolders: storage.folders, automatic: automatic)
     }
 
-    private func prepareQueue() -> Bool {
+    private func prepareQueue(for urls: [URL]) -> Bool {
         guard transcriptionQueue.acceptsWork else {
             message = transcriptionQueue.persistenceError ?? "작업 큐를 확인하세요."
             return false
         }
-        if !LaunchMode.isCheck {
+        let managed = urls.allSatisfy { url in
+            url.hasDirectoryPath && storage.folders.contains(url.deletingLastPathComponent())
+        }
+        if !LaunchMode.isCheck, !managed {
             do { try storage.prepareForRecording() }
             catch { message = error.localizedDescription; return false }
         }
@@ -566,9 +572,11 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         }
 
         do {
-            let folder = baseFolder.appendingPathComponent(Self.timestamp(), isDirectory: true)
-                .resolvingSymlinksInPath().standardizedFileURL
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let root = baseFolder
+            let protect = !LaunchMode.isCheck && RecordingDestination.needsProtection(root)
+            let plan = try RecordingDestination(root: root, name: Self.timestamp(),
+                                                protectedRoot: protect ? RecordingDestination.localRoot : nil)
+            let folder = plan.working
             library.activeRecordingFolder = folder
 
             let sink = AudioSink(folder: folder)
@@ -588,12 +596,16 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             }
             self.capture = capture
             self.sink = sink
+            destination = plan
+            if plan.protected { message = Self.protectedNotice }
             beginRecordingState(withMicrophone: withMic)
             bookmarks.begin(folder: sink.folder) { [weak self] in self?.elapsed }
             if !LaunchMode.isCheck { alerts.begin(folder: sink.folder, withMicrophone: withMic) }
         } catch {
             library.activeRecordingFolder = nil
-            fail("녹음을 시작하지 못했습니다: \(error.localizedDescription)", permission: true)
+            let permission: Bool
+            if case CaptureFailure.audio = error { permission = true } else { permission = false }
+            fail("녹음을 시작하지 못했습니다: \(error.localizedDescription)", permission: permission)
         }
     }
 
@@ -610,16 +622,25 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         self.sink = nil
         isStopping = false
         isSaving = true
+        let plan = destination
+        destination = nil
+        let withMic = recordingMicrophone
         endRecordingState()
         watcher.recordingStopped()
 
         let (tracks, errors) = await sink.finish()
+        var savedFolder = sink.folder
+        var notice: [String] = []
         var notes = errors
         if tracks.isEmpty {
             notes.append("녹음된 소리가 없습니다.")
         } else if tracks.count == 1 {
             let output = sink.folder.appendingPathComponent("전체.m4a")
-            do { try FileManager.default.copyItem(at: tracks[0].url, to: output); lastRecording = output }
+            do {
+                let source = tracks[0].url
+                try await Task.detached(priority: .utility) { try FileManager.default.copyItem(at: source, to: output) }.value
+                lastRecording = output
+            }
             catch { lastRecording = tracks[0].url; notes.append("전체 파일 복사 실패: \(error.localizedDescription)") }
         } else {
             let output = sink.folder.appendingPathComponent("전체.m4a")
@@ -636,9 +657,27 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             do { try sink.completeRecovery(tracks: tracks) }
             catch { notes.append("복구 원본을 보관했습니다: \(error.localizedDescription)") }
         }
+        if !tracks.isEmpty {
+            do { try sink.qualityReport(withMicrophone: withMic).save(in: sink.folder) }
+            catch { notice.append("녹음 품질 기록을 저장하지 못했습니다.") }
+        }
+        if let plan, plan.protected {
+            if notes.isEmpty {
+                do {
+                    savedFolder = try await plan.publish()
+                    lastRecording = savedFolder.appendingPathComponent("전체.m4a")
+                } catch { notice.append("선택한 위치로 옮기지 못했습니다. \(error.localizedDescription)") }
+            }
+            if savedFolder == sink.folder {
+                notice.append("이 Mac에 보관했습니다. \(savedFolder.path)")
+            }
+            if message == Self.protectedNotice { message = nil }
+        }
         if !notes.isEmpty {
-            message = notes.joined(separator: "\n")
-            audioLog.error("녹음 저장 결과: \(self.message ?? "", privacy: .public)")
+            audioLog.error("녹음 저장 결과: \(notes.joined(separator: "\n"), privacy: .private)")
+        }
+        if !notes.isEmpty || !notice.isEmpty {
+            message = ([message].compactMap { $0 } + notes + notice).joined(separator: "\n")
         }
         audioLog.info("녹음 저장 완료: 트랙 \(tracks.count, privacy: .public)개")
         library.activeRecordingFolder = nil
@@ -646,11 +685,11 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         if !tracks.isEmpty {
             if !LaunchMode.isCheck {
                 let keepSelection = library.isBrowsingRecordings || library.isPlaying || library.isBusy
-                await library.refresh(select: keepSelection ? nil : sink.folder)
+                await library.refresh(select: keepSelection ? nil : savedFolder)
             }
             // 자체 테스트는 회의록까지 확인하도록 항상 작성한다.
-            if notes.isEmpty, !LaunchMode.isLifecycleCheck, autoTranscribe || LaunchMode.isSelfTest, prepareQueue() {
-                enqueueTranscriptions([sink.folder], track: autoTranscriptionTrack, maxSpeakers: nil, automatic: true)
+            if notes.isEmpty, !LaunchMode.isLifecycleCheck, autoTranscribe || LaunchMode.isSelfTest, prepareQueue(for: [savedFolder]) {
+                enqueueTranscriptions([savedFolder], track: autoTranscriptionTrack, maxSpeakers: nil, automatic: true)
             }
         }
         isSaving = false

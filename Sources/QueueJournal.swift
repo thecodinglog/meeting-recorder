@@ -56,6 +56,28 @@ final class QueueJournal {
 
     deinit { close(descriptor) }
 
+    func checkpoint(_ id: UUID) -> URL {
+        file.deletingLastPathComponent().appendingPathComponent("\(id.uuidString).checkpoint")
+    }
+
+    func discardCheckpoint(_ id: UUID) {
+        let url = checkpoint(id)
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false else { return }
+        _ = unlink(url.path)
+    }
+
+    /// 정상적으로 읽은 대기열을 기준으로 완료된 작업과 취소된 작업의 임시 전사만 정리한다.
+    func discardOrphans(keeping entries: [QueueEntry]) {
+        let live = Set(entries.filter { !$0.minutes }.map(\.id))
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path) else { return }
+        for name in names where name.hasSuffix(".checkpoint") {
+            guard let id = UUID(uuidString: String(name.dropLast(".checkpoint".count))),
+                  name == checkpoint(id).lastPathComponent, !live.contains(id) else { continue }
+            discardCheckpoint(id)
+        }
+    }
+
     func read(in roots: [URL]) throws -> [QueueEntry] {
         guard FileManager.default.fileExists(atPath: file.path) else { return [] }
         let attrs = try FileManager.default.attributesOfItem(atPath: file.path)

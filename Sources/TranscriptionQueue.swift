@@ -48,7 +48,7 @@ final class TranscriptionQueue: ObservableObject {
             self.managedFolders = managedFolders
         }
 
-        func run(protectFolder: @escaping @Sendable (URL) async throws -> Void = { _ in },
+        func run(checkpoint: URL? = nil, protectFolder: @escaping @Sendable (URL) async throws -> Void = { _ in },
                  progress: @escaping @Sendable (String) async -> Void = { _ in }) async throws -> URL {
             if let minutes {
                 try await protectFolder(source)
@@ -62,9 +62,11 @@ final class TranscriptionQueue: ObservableObject {
             }
             if let folder {
                 try await protectFolder(folder)
-                return try await Transcriber.transcribe(folder: folder, track: track, speakerEngine: speakerEngine, maxSpeakers: maxSpeakers)
+                return try await Transcriber.transcribe(folder: folder, track: track, speakerEngine: speakerEngine,
+                                                        maxSpeakers: maxSpeakers, checkpoint: checkpoint, progress: progress)
             }
-            return try await Transcriber.transcribe(file: source, speakerEngine: speakerEngine, maxSpeakers: maxSpeakers)
+            return try await Transcriber.transcribe(file: source, speakerEngine: speakerEngine, maxSpeakers: maxSpeakers,
+                                                    checkpoint: checkpoint, progress: progress)
         }
     }
 
@@ -120,6 +122,7 @@ final class TranscriptionQueue: ObservableObject {
     @Published private(set) var persistenceError: String?
     @Published private(set) var preparingForQuit = false
     @Published private(set) var isComparing = false
+    private(set) var comparisonFolders = Set<URL>()
     var cancelComparison: (() -> Void)?
     var acceptsWork: Bool { !preparingForQuit && !restoring && (journalDirectory == nil || journal != nil) }
     @Published private(set) var progress = ""
@@ -170,6 +173,7 @@ final class TranscriptionQueue: ObservableObject {
                                           restoredFolder: entry.destination != nil || entry.isFolder)
                     return Item(id: entry.id, request: request, destination: entry.destination)
                 }
+                store.discardOrphans(keeping: entries)
                 return (store, jobs, entries.filter(\.minutes))
             }.value
             journal = store
@@ -233,9 +237,10 @@ final class TranscriptionQueue: ObservableObject {
         return true
     }
 
-    func beginComparison() -> Bool {
+    func beginComparison(in folders: Set<URL> = []) -> Bool {
         guard acceptsWork, !isProcessing, pendingCount == 0, !savingRecording, !memoryPressure, !holdRecording,
-              persistenceError == nil else { return false }
+              persistenceError == nil, folders.allSatisfy({ canReadFolder?($0) != false }) else { return false }
+        comparisonFolders = folders
         isComparing = true
         isProcessing = true
         return true
@@ -243,6 +248,7 @@ final class TranscriptionQueue: ObservableObject {
 
     func endComparison() {
         guard isComparing else { return }
+        comparisonFolders.removeAll()
         isComparing = false
         cancelComparison = nil
         isProcessing = false
@@ -281,6 +287,7 @@ final class TranscriptionQueue: ObservableObject {
     func removeWaiting(_ id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id && $0.status == .waiting }) else { return }
         let removed = items.remove(at: index)
+        if removed.request.kind == .transcription { journal?.discardCheckpoint(removed.id) }
         resolveDependents(of: removed, failure: "선행 전사를 취소했습니다.")
         persist()
         schedule()
@@ -315,18 +322,30 @@ final class TranscriptionQueue: ObservableObject {
     }
 
     func clearFinished() {
+        for item in items where item.status == .failed && item.request.kind == .transcription {
+            journal?.discardCheckpoint(item.id)
+        }
         items.removeAll { !$0.status.isPending }
     }
 
     func clearHistory(in folder: URL) {
         let path = folder.standardizedFileURL.path
         func belongs(_ url: URL) -> Bool { url.path == path || url.path.hasPrefix(path + "/") }
-        items.removeAll { !$0.status.isPending && (belongs($0.source) || $0.output.map(belongs) == true) }
+        let discarded = items.filter { !$0.status.isPending &&
+            (belongs($0.source) || $0.output.map(belongs) == true || $0.destination.map(belongs) == true) }
+        for item in discarded where item.status == .failed && item.request.kind == .transcription {
+            journal?.discardCheckpoint(item.id)
+        }
+        let ids = Set(discarded.map(\.id))
+        items.removeAll { ids.contains($0.id) }
         reviews.removeAll { belongs($0.source) }
         persist()
     }
 
     func removeAllWaiting() {
+        for item in items where item.status == .waiting && item.request.kind == .transcription {
+            journal?.discardCheckpoint(item.id)
+        }
         items.removeAll { $0.status == .waiting }
         persist()
         schedule()
@@ -434,7 +453,7 @@ final class TranscriptionQueue: ObservableObject {
                         try await QueueReceipt.$current.withValue(journal == nil ? nil : id) {
                             try Task.checkCancellation()
                             if let process { return try await process(request) }
-                            return try await request.run(protectFolder: { folder in
+                            return try await request.run(checkpoint: journal?.checkpoint(id), protectFolder: { folder in
                                 try await self.protectFolder(folder)
                             }, progress: { value in
                                 await self.updateProgress(value)

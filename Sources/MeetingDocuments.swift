@@ -88,7 +88,7 @@ enum MeetingDocuments {
     static let minutesName = "회의록.md"
     static let metadataName = ".minutes.json"
     static let derivedNames = [transcriptName, legacyTranscriptName, dataName, speakersName, minutesName, metadataName,
-                               originalTextName, originalDataName, ".meeting-task-state.json"]
+                               originalTextName, originalDataName, ".meeting-task-state.json", MeetingMinutesHistory.fileName]
 
     static func saveTranscript(_ document: TranscriptDocument, in folder: URL, offset: Double = 0) throws -> URL {
         try DocumentTransaction.repair(in: folder)
@@ -148,12 +148,12 @@ enum MeetingDocuments {
         return files
     }
 
-    private static func read(_ file: URL, maxMiB: Int) throws -> Data {
+    static func read(_ file: URL, maxMiB: Int) throws -> Data {
         let limit = maxMiB * 1_024 * 1_024
         let values = try FileManager.default.attributesOfItem(atPath: file.path)
         guard values[.type] as? FileAttributeType == .typeRegular,
               let size = values[.size] as? Int, size <= limit else {
-            throw RecordingError.invalid("전사 파일 크기와 형식을 확인하세요. \(file.lastPathComponent)")
+            throw RecordingError.invalid("문서 파일 크기와 형식을 확인하세요. \(file.lastPathComponent)")
         }
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
@@ -163,11 +163,18 @@ enum MeetingDocuments {
     }
 
     struct SpeakerAssignments: Codable { let fingerprint: String; let profiles: [SpeakerProfile] }
-    struct MinutesMetadata: Codable {
+    struct MinutesMetadata: Codable, Sendable {
         let fingerprint: String
         let provider: String
         let model: String
         let createdAt: Date
+        var privacy: MeetingPrivacyStatus?
+
+        var summary: String {
+            let source = MeetingLLMProvider(rawValue: provider)?.title ?? "AI 정보 없음"
+            let selected = provider.isEmpty ? "모델 미상" : MeetingTransmissionLog.displayModel(model)
+            return "\(createdAt.formatted(date: .abbreviated, time: .standard)) · \(source) · \(selected) · \(privacy?.title ?? "가림 기록 없음")"
+        }
     }
 
     static func transcriptURL(in folder: URL) -> URL? {

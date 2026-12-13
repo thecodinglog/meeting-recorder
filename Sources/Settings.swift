@@ -54,6 +54,8 @@ struct SettingsView: View {
                 .disabled(!recorder.canChangeStorage)
                 Text("새 녹음과 백업은 선택한 위치에 저장합니다. 기존 녹음은 이동하지 않고 목록에서 계속 보여줍니다. 백업은 각 녹음의 저장 위치 아래 ‘백업’ 폴더에 30일 동안 보관됩니다.")
                     .font(.caption).foregroundStyle(.secondary)
+                Text("외장 디스크나 네트워크 위치를 쓰면 먼저 이 Mac에 녹음합니다. 종료 후 선택한 위치에 저장하지 못하면 Mac에 보관하고 녹음 목록에 표시합니다.")
+                    .font(.caption).foregroundStyle(.secondary)
                 if let message = recorder.storageMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                 if !recorder.canChangeStorage { Text("녹음·저장·편집·음성 전사가 끝나면 변경할 수 있습니다.").font(.caption).foregroundStyle(.secondary) }
             }
@@ -160,7 +162,7 @@ private struct RecordingAlertSettings: View {
                            detail: "마이크가 30초, 시스템 소리가 1분 이상 조용하면 알립니다. 앱에서 끈 마이크는 제외합니다.",
                            isOn: $alerts.silenceEnabled)
             SettingsToggle("저장 공간과 남은 시간", systemImage: "externaldrive",
-                           detail: "녹음 중에만 1분마다 여유 공간을 확인합니다. 예상 녹음 가능 시간이 30분 미만이면 알립니다.",
+                           detail: "예상 녹음 시간이 30분, 10분, 5분, 2분 미만일 때 단계별로 알립니다.",
                            isOn: $alerts.diskEnabled)
             SettingsToggle("오디오 장치 변경 알림", systemImage: "headphones",
                            detail: "녹음 중 기본 입력 또는 출력 장치가 바뀌면 알려 줍니다.",

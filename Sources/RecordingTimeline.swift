@@ -97,6 +97,17 @@ struct RecordingEditor: View {
                 }
                 .disabled(editingUnavailable || library.isBusy)
             } else {
+                HStack {
+                    Picker("재생 속도", selection: $library.playbackRate) {
+                        ForEach([Float(0.75), 1, 1.25, 1.5, 1.75, 2], id: \.self) { rate in
+                            Text("\(rate.formatted())×").tag(rate)
+                        }
+                    }.fixedSize()
+                    Spacer()
+                    Toggle("무음 건너뛰기", isOn: $library.skipSilence).toggleStyle(.switch)
+                        .help("일반 재생에서 2초 이상 조용한 구간을 건너뜁니다. 원음은 유지됩니다.")
+                        .disabled(library.waveform.isEmpty)
+                }.controlSize(.small).disabled(library.isBusy || library.duration <= 0)
                 Text("파형을 클릭·드래그해 재생 위치를 이동하세요. ‘편집’을 누르면 좌우 자르기 핸들이 나타납니다.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }

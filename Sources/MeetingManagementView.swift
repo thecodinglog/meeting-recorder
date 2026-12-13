@@ -17,6 +17,12 @@ struct MeetingManagementButton: View {
 }
 
 private struct MeetingManagementView: View {
+    private enum Mode { case tasks, projects, search }
+    private struct Refresh: Equatable {
+        let revision: UUID?
+        let saving: Bool
+    }
+
     @ObservedObject var library: RecordingLibrary
     let recorder: Recorder
     let targets: Set<URL>
@@ -24,12 +30,13 @@ private struct MeetingManagementView: View {
     @AppStorage("minutes.myName") private var myName = ""
     @State private var entries: [MeetingManagementEntry] = []
     @State private var projects = [String]()
-    @State private var showProjects = false
+    @State private var mode = Mode.tasks
+    @State private var loadedRevision: UUID?
     @State private var project: String?
     @State private var assignment = ""
     @State private var onlyMine = false
     @State private var hideDone = false
-    @State private var loading = false
+    @State private var loading = true
     @State private var saving = false
     @State private var message: String?
     @State private var error: String?
@@ -44,7 +51,7 @@ private struct MeetingManagementView: View {
 
     private var filtered: [MeetingManagementEntry] {
         var visible = entries.filter { project == nil || $0.project == project }
-        if !showProjects {
+        if mode == .tasks {
             visible = visible.filter { entry in
                 entry.summary.tasks.contains { matches($0, in: entry) }
             }
@@ -64,10 +71,11 @@ private struct MeetingManagementView: View {
                 Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
             }
             HStack {
-                Picker("보기", selection: $showProjects) {
-                    Text("할 일").tag(false)
-                    Text("프로젝트").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 210)
+                Picker("보기", selection: $mode) {
+                    Text("할 일").tag(Mode.tasks)
+                    Text("프로젝트").tag(Mode.projects)
+                    Text("통합 검색").tag(Mode.search)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 300)
                 Spacer()
                 Picker("분류", selection: $project) {
                     Text("모든 프로젝트").tag(nil as String?)
@@ -75,7 +83,7 @@ private struct MeetingManagementView: View {
                     ForEach(projects, id: \.self) { name in Text(name).tag(Optional(name)) }
                 }.frame(maxWidth: 280)
             }
-            if showProjects {
+            if mode == .projects {
                 assignmentControls
                 HStack {
                     Button("이전 회의와 비교…", systemImage: "doc.on.doc") { comparing = true }
@@ -83,7 +91,7 @@ private struct MeetingManagementView: View {
                     Text("위에서 프로젝트를 고른 뒤 비교할 회의록 두 건을 선택하세요.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-            } else {
+            } else if mode == .tasks {
                 HStack {
                     Toggle("내 할 일만", isOn: $onlyMine)
                     TextField("회의록에 쓰인 내 이름", text: $myName)
@@ -98,8 +106,15 @@ private struct MeetingManagementView: View {
                 Text("읽지 못한 항목이 있습니다. 프로젝트에서 해당 녹음의 안내를 확인하세요.")
                     .foregroundStyle(.orange).font(.caption)
             }
-            content
-            if !showProjects {
+            if mode == .search, loadedRevision != nil {
+                MeetingProjectSearchView(entries: entries, project: project, revision: library.documentRevision,
+                                         transcripts: library.transcriptByFolder, minutes: library.minutesFolders,
+                                         open: open, taskRow: taskRow)
+                    .disabled(loading || saving || library.isBusy || loadedRevision != library.documentRevision)
+            } else {
+                content
+            }
+            if mode == .tasks {
                 Text("회의록 ‘후속 할 일’ 표를 모았습니다. 내 할 일은 입력한 이름 또는 ‘나’가 담당한 항목입니다. 완료 표시는 이 앱에만 저장됩니다.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -110,7 +125,17 @@ private struct MeetingManagementView: View {
         .sheet(isPresented: $comparing) {
             MeetingComparisonView(recorder: recorder, notes: recorder.notes, recordings: candidates)
         }
-        .task(id: library.documentRevision) { await reload() }
+        // 첫 조회 중 새 작업이 완료돼도 조회를 끝내고 달라진 행만 보충한다.
+        .task(id: Refresh(revision: loadedRevision == nil ? nil : library.documentRevision, saving: saving),
+              priority: .utility) {
+            if !saving { await reload() }
+        }
+        .onDisappear {
+            entries.removeAll()
+            projects.removeAll()
+            loadedRevision = nil
+            loading = true
+        }
         .alert(item: $reminder) { request in
             Alert(title: Text("미리 알림에 추가할까요?"),
                   message: Text("‘\(request.task.title)’과 회의 제목, 담당자, 기한, 근거 시각을 기본 목록에 복사합니다."),
@@ -127,7 +152,8 @@ private struct MeetingManagementView: View {
 
     @ViewBuilder private var content: some View {
         let rows = filtered
-        if loading {
+        let showProjects = mode == .projects
+        if loading && loadedRevision == nil {
             ProgressView("회의록을 확인하고 있습니다…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if rows.isEmpty {
             ContentUnavailableView(showProjects ? "해당 프로젝트의 녹음이 없습니다" : "표시할 할 일이 없습니다",
@@ -162,7 +188,7 @@ private struct MeetingManagementView: View {
                     }
                 }.padding(.vertical, 6)
             }
-            .disabled(saving || library.isBusy)
+            .disabled(loading || saving || library.isBusy)
         }
     }
 
@@ -206,15 +232,26 @@ private struct MeetingManagementView: View {
     }
 
     private func reload() async {
+        let revision = library.documentRevision
+        guard revision != loadedRevision else { return }
         loading = true
         do {
-            let rows = try await MeetingManagementEntry.load(library.items, minutes: library.minutesFolders)
+            // 연이어 완료된 작업은 마지막으로 화면에 반영한 시점부터 한 번에 갱신한다.
+            if loadedRevision != nil { try await Task.sleep(for: .milliseconds(250)) }
+            guard library.documentRevision == revision, !saving else { return }
+            let changes = loadedRevision.flatMap { library.documentChanges(since: $0) }
+            let rows = try await MeetingManagementEntry.load(library.items, minutes: library.minutesFolders,
+                                                               reusing: entries, changedFolders: changes)
             try Task.checkCancellation()
+            guard library.documentRevision == revision || loadedRevision == nil, !saving else { return }
+            if loadedRevision == nil {
+                let defaults = Set(rows.filter { targets.contains($0.id) }.map(\.project))
+                assignment = defaults.count == 1 ? defaults.first ?? "" : ""
+            }
             entries = rows
             refreshProjects()
-            let defaults = Set(rows.filter { targets.contains($0.id) }.map(\.project))
-            assignment = defaults.count == 1 ? defaults.first ?? "" : ""
-            loading = false
+            loadedRevision = revision
+            loading = library.documentRevision != revision
         } catch is CancellationError {
             return
         } catch {

@@ -133,6 +133,7 @@ struct MeetingWorkflowView: View {
                     Text("전사 또는 화자 정보가 바뀌었습니다. 최신 정보로 회의록을 다시 작성하세요.")
                         .font(.caption).foregroundStyle(.orange)
                 }
+                MeetingHistoryButtons(library: library, notes: notes, recording: recording)
                 if let error = notes.error { Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
                 if let message = notes.message { Text(message).font(.caption).foregroundStyle(.secondary) }
             }

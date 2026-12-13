@@ -9,6 +9,7 @@ struct RecordingAlertState {
 
     private(set) var active = Set<Kind>()
     private var announced = Set<Kind>()
+    private var diskStage = 0
     private var micLastSound: TimeInterval
     private var systemLastSound: TimeInterval
 
@@ -37,9 +38,20 @@ struct RecordingAlertState {
     mutating func updateDisk(minutes: Int?) -> Bool {
         if let minutes, minutes >= 30 {
             active.remove(.disk)
+            diskStage = 0
             return false
         }
-        return mark(.disk)
+        active.insert(.disk)
+        let stage: Int
+        switch minutes ?? 29 {
+        case 0...1: stage = 4
+        case 2...4: stage = 3
+        case 5...9: stage = 2
+        default: stage = 1
+        }
+        guard stage > diskStage else { return false }
+        diskStage = stage
+        return true
     }
 
     mutating func mark(_ kind: Kind) -> Bool {
@@ -162,20 +174,23 @@ final class RecordingAlertMonitor: ObservableObject {
     private func checkSpace() {
         let now = ProcessInfo.processInfo.systemUptime
         guard diskEnabled, let folder, diskTask == nil, now >= nextDiskCheck else { return }
-        nextDiskCheck = now + 60
+        nextDiskCheck = now + ((remainingMinutes ?? 30) < 5 ? 10 : 60)
         diskTask = Task { [weak self] in
             let available = await Task.detached(priority: .utility) {
-                // URL 속성 캐시를 재사용하지 않아 외장 디스크의 현재 여유 공간을 반영한다.
-                try? URL(fileURLWithPath: folder.path).resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+                RecordingDestination.capacity(folder)
             }.value
             guard let self, !Task.isCancelled, self.folder == folder, self.diskEnabled else { return }
             self.diskTask = nil
-            let minutes = available.map { RecordingAlertState.remainingMinutes(bytes: Int64($0), withMicrophone: self.withMicrophone) }
+            let minutes = available.map { RecordingAlertState.remainingMinutes(bytes: $0, withMicrophone: self.withMicrophone) }
+            if let minutes, minutes < 5 { self.nextDiskCheck = now + 10 }
             if minutes != self.remainingMinutes { self.remainingMinutes = minutes }
             let new = self.state.updateDisk(minutes: minutes)
             let low = self.state.active.contains(.disk)
             if self.diskWarning != low { self.diskWarning = low }
-            if new, let text = self.capacityText { self.panel.show(text) }
+            if new, let text = self.capacityText {
+                let urgent = (minutes ?? 30) <= 1
+                self.panel.show(urgent ? "\(text). 녹음을 마치고 여유 공간을 확보하세요." : text)
+            }
         }
     }
 
@@ -214,6 +229,25 @@ private final class RecordingAlertDevices {
         for (original, listener) in listeners {
             var address = original
             AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener)
+        }
+    }
+}
+
+struct RecordingCapacityPreview: View {
+    let root: URL
+    let microphone: Bool
+    @State private var minutes: Int?
+    var body: some View {
+        Group {
+            if let minutes {
+                let time = minutes == 0 ? "1분 미만" : minutes >= 60 ? "\(minutes / 60)시간 \(minutes % 60)분" : "\(minutes)분"
+                Label("예상 녹음 가능 시간 \(time)", systemImage: "internaldrive")
+                    .font(.caption).foregroundStyle(minutes < 30 ? Color.orange : Color.secondary)
+            } else { Color.clear.frame(height: 0) }
+        }.task(id: "\(root.path)/\(microphone)") {
+            let value = await RecordingDestination.estimate(root: root, microphone: microphone,
+                                                            allowCreation: root == RecordingStorage.defaultFolder)
+            if !Task.isCancelled { minutes = value }
         }
     }
 }

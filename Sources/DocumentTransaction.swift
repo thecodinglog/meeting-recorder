@@ -6,7 +6,7 @@ import Darwin
 enum DocumentTransaction {
     private static let pending = ".meeting-documents-pending"
     private static let allowed = Set([MeetingDocuments.transcriptName, MeetingDocuments.dataName,
-                                      MeetingDocuments.minutesName, MeetingDocuments.metadataName,
+                                      MeetingDocuments.minutesName, MeetingDocuments.metadataName, MeetingMinutesHistory.fileName,
                                       MeetingDocuments.speakersName, MeetingDocuments.originalTextName,
                                       MeetingDocuments.originalDataName,
                                       RecordingInfo.fileName, QueueReceipt.fileName])
@@ -98,7 +98,7 @@ enum DocumentTransaction {
         }
     }
 
-    private static func exclusively(in folder: URL, _ operation: () throws -> Void) throws {
+    static func exclusively(in folder: URL, _ operation: () throws -> Void) throws {
         let fd = open(folder.path, O_RDONLY | O_DIRECTORY)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }

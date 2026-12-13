@@ -33,6 +33,30 @@ private struct RecordingFixture {
 }
 
 struct RecordingStoreTests {
+    @Test @MainActor func playbackControlsAndDiagnosticTimesSurviveEdits() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let quality = RecordingQuality(events: [.init(kind: .gap, microphone: true, start: 2, end: 2.6)],
+                                       interruptions: 1)
+        try quality.save(in: f.folder)
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        #expect(library.quality == quality)
+        library.playbackRate = 1.5
+        library.skipSilence = true
+        library.togglePlayback()
+        #expect(library.isPlaying)
+        library.playDiagnostic(at: 2.5)
+        #expect(library.clock.position == 0.5)
+        library.pause()
+        library.trimStart = 1
+        library.trimEnd = 3
+        #expect(await library.trim(includingTracks: false))
+        #expect(library.quality == quality.clipped(from: 1, to: 3))
+        #expect(library.playbackRate == 1.5)
+        #expect(library.skipSilence)
+    }
+
     @Test func metadataReadsRejectOversizedFiles() throws {
         let f = try RecordingFixture()
         defer { f.remove() }
