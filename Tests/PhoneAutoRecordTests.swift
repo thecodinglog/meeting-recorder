@@ -138,3 +138,22 @@ struct PhoneAutoRecordTests {
         #expect(MicUsage.detectionID("com.apple.Siri", phoneRunning: true, faceTimeRunning: false) == "com.apple.Siri")
     }
 }
+
+extension PhoneAutoRecordTests {
+    @Test func manualRestartDuringPhoneCallKeepsRecordingAfterHangup() {
+        let f = PhoneFixture(automatic: true)
+        defer { f.cleanup() }
+        f.phoneStarts()
+        f.recorder.stop()
+        f.watcher.recordingStopped()
+        f.watcher.poll()
+        #expect(f.recorder.starts == 1)
+        f.recorder.start()
+        f.watcher.poll()
+        f.phoneEnds()
+        #expect(f.recorder.isRecording)
+        #expect(f.recorder.stops == 1)
+        #expect(f.watcher.activeApp == nil)
+        f.recorder.stop()
+    }
+}

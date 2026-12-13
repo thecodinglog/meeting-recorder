@@ -44,6 +44,7 @@ struct MeetingWorkflowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            MeetingManagementButton(library: library, recordings: [recording])
             VStack(alignment: .leading, spacing: 10) {
                 Label("1. 음성 전사", systemImage: "waveform").font(.headline)
                 Text("선택한 트랙을 이 Mac에서 전사합니다. 다시 전사하면 이 녹음의 전사 문서를 갱신합니다.")
@@ -74,7 +75,7 @@ struct MeetingWorkflowView: View {
                     Text("화자를 확인해 이름과 역할을 입력하세요. 자동 분리는 틀릴 수 있으며, 비워 둔 정보는 추측하지 않습니다.")
                         .font(.caption).foregroundStyle(.secondary)
                     ForEach($notes.profiles) { $profile in
-                        let sample = document.sample(for: profile.id)
+                        let sample = notes.samples[profile.id]
                         let active = library.speakerSample?.speaker == profile.id
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -121,10 +122,13 @@ struct MeetingWorkflowView: View {
                 HStack {
                     Button(notes.minutesURL == nil ? "회의록 작성" : "회의록 다시 작성") {
                         recorder.generateMinutes([recording], track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
+                        notes.includeBookmarks = false
                     }.buttonStyle(.borderedProminent)
                         .disabled(busy || isQueued(.minutes) || notes.selectedStatus?.ready != true || (notes.document == nil && !Transcriber.isAvailable))
                     if let url = notes.minutesURL { Button("회의록 열기") { NSWorkspace.shared.open(url) } }
-                    if generating { Button("취소") { recorder.transcriptionQueue.cancelCurrentMinutes() } }
+                    if generating, let id = recorder.transcriptionQueue.current?.id {
+                        Button("취소") { recorder.transcriptionQueue.cancelCurrent(id) }
+                    }
                 }
                 if generating {
                     ProgressView(recorder.transcriptionQueue.progress).progressViewStyle(.linear)
@@ -224,12 +228,15 @@ private struct MeetingGenerationSettings: View {
             if notes.provider == .codex, let error = notes.modelListError {
                 Text(error).font(.caption).foregroundStyle(.secondary)
             }
+            MeetingTemplatePicker(notes: notes)
             TextField("추가 요청 · 예: 일정과 담당자 중심으로 정리", text: $notes.extraRequest, axis: .vertical)
                 .textFieldStyle(.roundedBorder).lineLimit(1...3)
-            Text("설치된 Codex·Claude의 기존 구독 로그인을 사용합니다. 회의록 작성 시 전사와 화자 정보가 선택한 AI로 전달됩니다.")
+            Toggle("이번 작성에 선택한 녹음의 책갈피 시각과 메모 포함", isOn: $notes.includeBookmarks)
+            Text("회의록 작성 시 전사, 화자 정보, 템플릿과 추가 요청을 선택한 AI로 보냅니다. 위 옵션을 켜면 책갈피 메모도 함께 보냅니다.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
+        .onDisappear { notes.includeBookmarks = false }
     }
 }
 
@@ -244,6 +251,7 @@ struct BatchRecordingWorkflow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("녹음 \(recordings.count)개 선택").font(.title2.bold())
+            MeetingManagementButton(library: recorder.library, recordings: recordings)
             TranscriptionTrackPicker(selection: $track, folders: recordings.map(\.folder))
             SpeakerOptions(maxSpeakers: $maxSpeakers)
             Button("선택한 녹음 전사 시작") {
@@ -256,10 +264,12 @@ struct BatchRecordingWorkflow: View {
                 .font(.caption).foregroundStyle(.secondary)
             Button("선택한 녹음 회의록 작성") {
                 recorder.generateMinutes(recordings, track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
+                notes.includeBookmarks = false
                 if recorder.isTranscribing { openWindow(id: "transcriptions") }
             }
             .buttonStyle(.borderedProminent)
             .disabled(!recorder.canAddTranscriptions || notes.selectedStatus?.ready != true)
         }.padding(20).card()
+            .onChange(of: recordings.map(\.id)) { _, _ in notes.includeBookmarks = false }
     }
 }

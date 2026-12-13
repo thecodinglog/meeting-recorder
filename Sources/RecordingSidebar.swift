@@ -11,6 +11,9 @@ struct RecordingSidebar: View {
     @State private var hits: [RecordingSearchHit] = []
     @State private var finished: SearchRequest?
     @State private var searchError: String?
+    @State private var removal: [SavedRecording] = []
+    @State private var confirmRemoval = false
+    @State private var removalError: String?
 
     private struct SearchRequest: Equatable {
         let text: String
@@ -27,6 +30,31 @@ struct RecordingSidebar: View {
         return library.items.map { RecordingSearchHit(recording: $0, source: "") }
     }
 
+    private var searching: Bool { !request.text.isEmpty && finished != request }
+
+    private func requestRemoval(_ ids: Set<URL>) {
+        let targets = library.items.filter { ids.contains($0.id) }
+        guard !searching, targets.count == ids.count, library.canRemove(targets) else {
+            removalError = "녹음·저장·전사 중인 항목이나 다른 저장 위치를 포함하는 폴더는 제외하고 다시 선택하세요."
+            return
+        }
+        removal = targets
+        confirmRemoval = true
+    }
+
+    private func moveToTrash() {
+        let targets = removal
+        Task {
+            let moved = await library.moveToTrash(targets)
+            if moved.count != targets.count { removalError = library.message }
+            selection.subtract(moved)
+            if !moved.isEmpty, selection.isEmpty, query.isEmpty, let id = library.selected?.id {
+                selection = [id]
+            }
+            removal = []
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -41,7 +69,13 @@ struct RecordingSidebar: View {
             List(visibleRows, id: \.recording.id, selection: $selection) { hit in
                 row(hit.recording, source: hit.source)
             }
-            .disabled(library.isBusy || (!request.text.isEmpty && finished != request))
+            .contextMenu(forSelectionType: URL.self) { ids in
+                if !ids.isEmpty {
+                    Button("휴지통으로 이동", systemImage: "trash", role: .destructive) { requestRemoval(ids) }
+                }
+            }
+            .onDeleteCommand { if !selection.isEmpty { requestRemoval(selection) } }
+            .disabled(library.isBusy || searching)
             .overlay {
                 if !request.text.isEmpty {
                     if finished != request {
@@ -55,9 +89,30 @@ struct RecordingSidebar: View {
             HStack {
                 Button { Task { await library.refresh() } } label: { Image(systemName: "arrow.clockwise") }
                     .help("녹음 목록 새로 고침").accessibilityLabel("녹음 목록 새로 고침")
+                    .disabled(library.isBusy)
+                Button(role: .destructive) { requestRemoval(selection) } label: {
+                    Label(selection.count > 1 ? "\(selection.count)개 삭제" : "삭제", systemImage: "trash")
+                }
+                .help("선택한 녹음 폴더를 휴지통으로 이동합니다.")
+                .disabled(selection.isEmpty || library.isBusy || searching)
                 Spacer()
                 Button("백업 폴더") { library.openBackups() }
             }.padding(12)
+        }
+        .confirmationDialog("녹음 \(removal.count)개를 휴지통으로 옮길까요?",
+                            isPresented: $confirmRemoval, titleVisibility: .visible) {
+            Button("휴지통으로 이동", role: .destructive) { moveToTrash() }
+            Button("취소", role: .cancel) { removal = [] }
+        } message: {
+            let titles = removal.prefix(4).map { "‘\($0.title)’" }.joined(separator: ", ")
+            let more = removal.count > 4 ? " 외 \(removal.count - 4)개" : ""
+            Text("\(titles)\(more)\n녹음 폴더 안의 오디오, 전사, 회의록과 기타 파일을 모두 옮깁니다. 별도 ZIP 백업과 가져오기 전 외부 원본은 유지됩니다.")
+        }
+        .alert("일부 녹음을 옮길 수 없습니다", isPresented: Binding(
+            get: { removalError != nil }, set: { if !$0 { removalError = nil } })) {
+            Button("확인") { removalError = nil }
+        } message: {
+            Text(removalError ?? "")
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.showRecording)) { notification in
             guard let folder = notification.object as? URL else { return }

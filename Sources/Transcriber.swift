@@ -27,15 +27,7 @@ enum Transcriber {
 
     static let transcriptName = MeetingDocuments.transcriptName
 
-    /// whisper-cli 스레드 수. Apple Silicon에서는 성능 코어 수만큼만 준다.
-    /// 효율 코어까지 쓰면 더 빨라지지 않고 전력만 더 들며, 녹음·다른 앱과 경쟁한다.
-    static let whisperThreads: Int = {
-        var cores: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        let count = sysctlbyname("hw.perflevel0.logicalcpu", &cores, &size, nil, 0) == 0 && cores > 0
-            ? Int(cores) : ProcessInfo.processInfo.activeProcessorCount
-        return min(max(count, 1), 8)
-    }()
+    static let whisperThreads = ProcessBudget.workerThreads
     private static let offsetsName = ".tracks.json"
 
     struct Segment: Codable, Equatable {
@@ -116,19 +108,13 @@ enum Transcriber {
             }
 
             let lines = merge(segments)
+            try Task.checkCancellation()
             if let recording {
                 let document = TranscriptDocument(title: recording.title, segments: lines, warnings: diagnostic.warnings,
                                                   speakerEngine: canUse(speakerEngine) ? speakerEngine.title : "화자 구분 없음",
                                                   track: track)
                 diagnostic.stage = "전사 저장"
-                let transcript = try MeetingDocuments.saveTranscript(document, in: recording.folder, offset: offset)
-                if recording.transcriptOutdated {
-                    let infoURL = recording.folder.appendingPathComponent(RecordingInfo.fileName)
-                    var info = try JSONDecoder().decode(RecordingInfo.self, from: Data(contentsOf: infoURL))
-                    info.transcriptOutdated = false
-                    try JSONEncoder().encode(info).write(to: infoURL, options: .atomic)
-                }
-                return transcript
+                return try MeetingDocuments.saveTranscript(document, in: recording.folder, offset: offset)
             }
             let legend = lines.contains { $0.speaker != "화자" }
                 ? "화자 번호는 목소리로 나눠 먼저 말한 순서대로 붙임(틀릴 수 있음)"
@@ -151,7 +137,6 @@ enum Transcriber {
         diagnostic.stage = "음성 인식 실행 (\(speaker))"
         let base = work.appendingPathComponent(speaker)
         let logURL = work.appendingPathComponent("\(speaker).log")
-        FileManager.default.createFile(atPath: logURL.path, contents: nil)
 
         // -mc 0: 앞 구간 문장을 다음 구간의 힌트로 넘기지 않는다. 같은 문장을 수십 번 반복해 적는 오류가 사라지고
         // 2배 빨라진다(194초 음성 기준 40초 → 19초, 정답 대비 글자 오류 0%).
@@ -167,27 +152,19 @@ enum Transcriber {
         try JSONEncoder().encode([whisperPath] + arguments)
             .write(to: work.appendingPathComponent("\(speaker).command.json"))
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: whisperPath)
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        let logHandle = try FileHandle(forWritingTo: logURL)
-        defer { try? logHandle.close() }
-        process.standardError = logHandle
-        // 녹음이나 사용자 작업보다 뒤로 미룬다. 한가할 때는 그대로 전체 속도로 돈다.
-        process.qualityOfService = .utility
-
-        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
-            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
-            do { try process.run() } catch { continuation.resume(throwing: error) }
-        }
-        guard status == 0 else {
-            let log = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
-            throw Failure.whisper(String(log.suffix(300)).trimmingCharacters(in: .whitespacesAndNewlines))
+        let result = try await LocalCommand.run(executable: URL(fileURLWithPath: whisperPath),
+            arguments: arguments, environment: ProcessInfo.processInfo.environment, timeout: 6 * 3600, errorLog: logURL)
+        guard result.status == 0 else {
+            throw Failure.whisper(String(decoding: result.stderr.suffix(600), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
         diagnostic.stage = "음성 인식 결과 읽기 (\(speaker).json)"
-        let data = try Data(contentsOf: base.appendingPathExtension("json"))
+        let json = base.appendingPathExtension("json")
+        guard (try json.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 16 * 1_024 * 1_024 else {
+            throw RecordingError.invalid("전사 결과가 너무 큽니다. 녹음을 나누어 전사하세요.")
+        }
+        let data = try Data(contentsOf: json)
         let segments = try decodeWhisper(data, speaker: speaker)
         if String(data: data, encoding: .utf8) == nil {
             try diagnostic.retainWarning("음성 인식 결과의 잘못된 문자를 �로 표시했습니다. 해당 구간은 원음을 확인해 주세요.")

@@ -112,7 +112,8 @@ enum RecordingRecovery {
                     let values = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                     guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
                     do {
-                        if try await recover(folder: folder) { result.folders.append(folder) }
+                        try DocumentTransaction.repair(in: folder)
+                        if let restored = try await recoverDestination(folder) { result.folders.append(restored) }
                     } catch {
                         result.errors.append("\(folder.lastPathComponent): \(error.localizedDescription)")
                     }
@@ -127,18 +128,35 @@ enum RecordingRecovery {
 
     /// 성공한 뒤에만 원본을 지운다. 변환·합치기·교체 중 종료돼도 다음 실행에서 재시도한다.
     static func recover(folder: URL) async throws -> Bool {
+        try await recoverDestination(folder) != nil
+    }
+
+    static func isPending(in folder: URL) -> Bool {
+        FileManager.default.fileExists(atPath: folder.appendingPathComponent(RecordingJournal.directoryName).path)
+    }
+
+    private static func recoverDestination(_ original: URL) async throws -> URL? {
         let fm = FileManager.default
+        var folder = original
         // 완료 표시(디렉터리 이름 변경) 뒤 청소 중 종료됐던 파일도 정리한다.
         let completed = folder.appendingPathComponent(RecordingJournal.directoryName + "-complete")
         if fm.fileExists(atPath: completed.path) { try? fm.removeItem(at: completed) }
-        let directory = folder.appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
-        guard fm.fileExists(atPath: directory.path) else { return false }
+        var directory = folder.appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
+        guard fm.fileExists(atPath: directory.path) else { return nil }
         let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard values.isDirectory == true, values.isSymbolicLink != true else { return false }
+        guard values.isDirectory == true, values.isSymbolicLink != true else { return nil }
         let lease: RecordingRecoveryLease
         do { lease = try RecordingRecoveryLease(directory: directory) }
-        catch let error as POSIXError where error.code == .EWOULDBLOCK { return false }
+        catch let error as POSIXError where error.code == .EWOULDBLOCK { return nil }
         defer { withExtendedLifetime(lease) {} }
+        // 이전 버전에서 이미 편집한 녹음은 건드리지 않는다. 재시도도 새 폴더에서 이어간다.
+        if fm.fileExists(atPath: folder.appendingPathComponent(RecordingInfo.fileName).path) {
+            folder = original.deletingLastPathComponent().appendingPathComponent("복구-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+            let moved = folder.appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
+            try fm.moveItem(at: directory, to: moved)
+            directory = moved
+        }
         let stage = directory.appendingPathComponent("export", isDirectory: true)
         if fm.fileExists(atPath: stage.path) { try fm.removeItem(at: stage) }
         try fm.createDirectory(at: stage, withIntermediateDirectories: true)
@@ -146,15 +164,10 @@ enum RecordingRecovery {
         for (name, channels) in RecordingJournal.names {
             let source = directory.appendingPathComponent(name + ".pcm")
             guard fm.fileExists(atPath: source.path) else { continue }
-            let caf = stage.appendingPathComponent(name + ".caf")
-            // 긴 녹음의 읽기/변환은 UI 스레드 밖에서 실행한다.
-            guard let start = try await Task.detached(priority: .utility, operation: {
-                try decode(source: source, to: caf, channels: channels)
-            }).value else { continue }
             let output = stage.appendingPathComponent(name + ".m4a")
-            try await Mixer.mix([Track(url: caf, startTime: start)], to: output)
-            try await validate(output)
-            tracks.append(Track(url: output, startTime: start))
+            if let track = try await exportTrack(source: source, channels: channels, output: output) {
+                tracks.append(track)
+            }
         }
         guard !tracks.isEmpty else {
             // 복구 가능한 완전한 버퍼가 없다. 자동 삭제하지 않아 수동 확인이 가능하다.
@@ -162,7 +175,6 @@ enum RecordingRecovery {
         }
         let mixed = stage.appendingPathComponent("전체.m4a")
         try await Mixer.mix(tracks, to: mixed)
-        try await validate(mixed)
         // rename은 같은 파일시스템에서 원자적으로 교체한다. 도중 실패해도 journal은 남는다.
         for output in tracks.map(\.url) + [mixed] {
             let destination = folder.appendingPathComponent(output.lastPathComponent)
@@ -173,7 +185,32 @@ enum RecordingRecovery {
         try saveOffsets(tracks, in: folder)
         try commit(directory: directory, folder: folder,
             outputs: (tracks.map(\.url) + [mixed]).map { folder.appendingPathComponent($0.lastPathComponent) })
-        return true
+        return folder
+    }
+
+    static func restoreTrack(name: String, channels: Int, directory: URL, destination: URL,
+                             expectedFrames: Int64) async throws -> Track {
+        let output = directory.appendingPathComponent(UUID().uuidString + ".m4a")
+        defer { try? FileManager.default.removeItem(at: output) }
+        let source = directory.appendingPathComponent(name + ".pcm")
+        guard let track = try await exportTrack(source: source, channels: channels, output: output,
+                                                expectedFrames: expectedFrames) else {
+            throw RecordingError.invalid("복구할 음성이 없습니다.")
+        }
+        guard rename(output.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return Track(url: destination, startTime: track.startTime)
+    }
+
+    private static func exportTrack(source: URL, channels: Int, output: URL, expectedFrames: Int64? = nil) async throws -> Track? {
+        let caf = output.deletingPathExtension().appendingPathExtension("caf")
+        defer { try? FileManager.default.removeItem(at: caf) }
+        guard let start = try await Task.detached(priority: .utility, operation: {
+            try decode(source: source, to: caf, channels: channels, expectedFrames: expectedFrames)
+        }).value else { return nil }
+        try await Mixer.mix([Track(url: caf, startTime: start)], to: output)
+        return Track(url: output, startTime: start)
     }
 
     /// 청소 도중 죽어도 일부 남은 원본으로 완성된 녹음을 덮어쓰지 않도록 먼저 원자적으로 완료 처리한다.
@@ -196,17 +233,9 @@ enum RecordingRecovery {
         try JSONEncoder().encode(offsets).write(to: folder.appendingPathComponent(".tracks.json"), options: .atomic)
     }
 
-    private static func validate(_ url: URL) async throws {
-        let asset = AVURLAsset(url: url)
-        let duration = try await asset.load(.duration).seconds
-        guard duration.isFinite, duration > 0, try await !asset.loadTracks(withMediaType: .audio).isEmpty else {
-            throw RecordingError.invalid("복구된 음성 파일을 확인하지 못했습니다.")
-        }
-    }
-
     /// 각 레코드: magic(4), 채널(4), 프레임(4), host time Double(8), interleaved Int16 PCM.
     /// 마지막 레코드가 쓰다 만 상태이면 앞의 완전한 레코드까지만 사용한다.
-    static func decode(source: URL, to output: URL, channels: Int) throws -> CMTime? {
+    static func decode(source: URL, to output: URL, channels: Int, expectedFrames: Int64? = nil) throws -> CMTime? {
         let reader = try FileHandle(forReadingFrom: source)
         defer { try? reader.close() }
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: AVAudioChannelCount(channels))!
@@ -215,7 +244,9 @@ enum RecordingRecovery {
         let destination = try AVAudioFile(forWriting: output, settings: settings)
         var origin: Double?
         var written: Int64 = 0
-        while let header = try reader.readExactly(20) {
+        var received: Int64 = 0
+        while try autoreleasepool(invoking: {
+            guard let header = try reader.readExactly(20) else { return false }
             let magic: UInt32 = header.integer(at: 0)
             let storedChannels: UInt32 = header.integer(at: 4)
             let count: UInt32 = header.integer(at: 8)
@@ -225,7 +256,8 @@ enum RecordingRecovery {
                   count > 0, count <= 480_000, time.isFinite, time >= 0 else {
                 throw RecordingError.invalid("복구 원본의 오디오 헤더가 손상되었습니다.")
             }
-            guard let payload = try reader.readExactly(Int(count) * channels * 2) else { break }
+            guard let payload = try reader.readExactly(Int(count) * channels * 2) else { return false }
+            received += Int64(count)
             if origin == nil { origin = time }
             let position = ((time - origin!) * 48_000).rounded()
             guard position.isFinite, position >= 0, position < Double(Int64.max / 2) else {
@@ -246,7 +278,7 @@ enum RecordingRecovery {
             }
             let skip = Int(min(max(written - frame, 0), Int64(count)))
             let frames = Int(count) - skip
-            guard frames > 0 else { continue }
+            guard frames > 0 else { return true }
             let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
             pcm.frameLength = AVAudioFrameCount(frames)
             payload.withUnsafeBytes { raw in
@@ -260,6 +292,10 @@ enum RecordingRecovery {
             }
             try destination.write(from: pcm)
             written += Int64(frames)
+            return true
+        }) {}
+        if let expectedFrames, received != expectedFrames {
+            throw RecordingError.invalid("복구 원본에서 일부 버퍼를 읽지 못했습니다.")
         }
         return origin.map { CMTime(seconds: $0, preferredTimescale: 1_000_000_000) }
     }

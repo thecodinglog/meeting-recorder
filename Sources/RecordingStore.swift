@@ -25,9 +25,11 @@ struct SavedRecording: Identifiable, Equatable, Sendable {
     let createdAt: Date
     let mainOffset: Double
     let transcriptOutdated: Bool
+    var editID: UUID?
+    var folderNumber: UInt64?
 
     private var trackOffsets: [String: Double] {
-        (try? Data(contentsOf: folder.appendingPathComponent(".tracks.json")))
+        (try? RecordingInfo.readMetadata(folder.appendingPathComponent(".tracks.json")))
             .flatMap { try? JSONDecoder().decode([String: Double].self, from: $0) } ?? [:]
     }
 
@@ -37,6 +39,19 @@ struct SavedRecording: Identifiable, Equatable, Sendable {
         let file = folder.appendingPathComponent(track.rawValue + ".m4a")
         let offset = trackOffsets[file.lastPathComponent] ?? 0
         guard offset.isFinite, offset >= 0 else { throw RecordingError.invalid("트랙의 시작 시각 정보가 올바르지 않습니다.") }
+        if editID != nil || mainOffset > 0 {
+            // 개별 트랙의 원음은 유지하되, 전사에는 편집한 구간과 겹치는 부분만 사용한다.
+            let start = max(mainOffset, offset)
+            let length = try await RecordingStore.duration(file)
+            let end = min(mainOffset + (try await RecordingStore.duration(audio)), offset + length)
+            guard end > start else { throw RecordingError.invalid("남긴 구간에 \(track.rawValue) 소리가 없습니다.") }
+            if start > offset || end < offset + length {
+                let clipped = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+                defer { try? FileManager.default.removeItem(at: clipped) }
+                try await RecordingStore.export(file, start: start - offset, end: end - offset, to: clipped)
+                return try await use(clipped, start)
+            }
+        }
         return try await use(file, offset)
     }
 
@@ -69,7 +84,23 @@ struct RecordingInfo: Codable {
     var createdAt: Date
     var mainOffset: Double = 0
     var transcriptOutdated = false
+    var editID: UUID?
     static let fileName = ".recording.json"
+
+    /// 외부 폴더를 가져오거나 목록을 열 때 메타데이터 한 파일은 최대 1 MiB만 읽는다.
+    static func readMetadata(_ file: URL) throws -> Data {
+        let limit = 1_024 * 1_024
+        let values = try FileManager.default.attributesOfItem(atPath: file.path)
+        guard values[.type] as? FileAttributeType == .typeRegular,
+              let size = values[.size] as? Int, size <= limit else {
+            throw RecordingError.invalid("메타데이터 파일의 형식이나 크기를 확인하세요. \(file.lastPathComponent)")
+        }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: size + 1) ?? Data()
+        guard data.count == size else { throw CocoaError(.fileReadCorruptFile) }
+        return data
+    }
 }
 
 enum RecordingError: LocalizedError {
@@ -114,7 +145,7 @@ struct RecordingBackups {
         for file in try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isSymbolicLinkKey]) {
             guard file.lastPathComponent.hasSuffix(".backup.json"),
                   (try file.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true,
-                  let data = try? Data(contentsOf: file), let entry = try? JSONDecoder().decode(Entry.self, from: data),
+                  let data = try? RecordingInfo.readMetadata(file), let entry = try? JSONDecoder().decode(Entry.self, from: data),
                   entry.version == 1, file.lastPathComponent == manifest(entry.id).lastPathComponent,
                   entry.createdAt <= limit else { continue }
             let archive = folder.appendingPathComponent(entry.archiveName)
@@ -134,14 +165,7 @@ struct RecordingBackups {
     }
 
     private func run(_ executable: String, _ arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
+        guard try LocalCommand.runBackup(executable, arguments: arguments) == 0 else {
             throw RecordingError.invalid("원본 압축 백업을 만들거나 검증하지 못했습니다. 원본은 변경하지 않았습니다.")
         }
     }
@@ -170,7 +194,7 @@ actor RecordingStore {
     static func recording(in sourceFolder: URL) throws -> SavedRecording {
         let folder = sourceFolder.resolvingSymlinksInPath().standardizedFileURL
         let fm = FileManager.default
-        let info = (try? Data(contentsOf: folder.appendingPathComponent(RecordingInfo.fileName)))
+        let info = (try? RecordingInfo.readMetadata(folder.appendingPathComponent(RecordingInfo.fileName)))
             .flatMap { try? JSONDecoder().decode(RecordingInfo.self, from: $0) }
         let files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         let audio = info.flatMap { info -> URL? in
@@ -185,42 +209,82 @@ actor RecordingStore {
             }
             ?? files.first { trackNames.contains($0.lastPathComponent) }
         guard let audio else { throw RecordingError.invalid("재생할 녹음 파일이 없습니다.") }
-        let created = info?.createdAt ?? (try? folder.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date.distantPast
+        let attributes = try fm.attributesOfItem(atPath: folder.path)
+        let created = info?.createdAt ?? (attributes[.creationDate] as? Date) ?? Date.distantPast
         return SavedRecording(folder: folder, title: info?.title ?? folder.lastPathComponent,
                               audio: audio, createdAt: created, mainOffset: info?.mainOffset ?? 0,
-                              transcriptOutdated: info?.transcriptOutdated ?? false)
+                              transcriptOutdated: info?.transcriptOutdated ?? false, editID: info?.editID,
+                              folderNumber: attributes[.systemFileNumber] as? UInt64)
+    }
+
+    /// 대화상자가 열린 사이 같은 경로에 다른 녹음이 생기면 작업을 중단한다.
+    func validateChange(_ recording: SavedRecording) throws {
+        try validateFolder(recording.folder)
+        guard !editing.contains(recording.folder), recording.folderNumber != nil,
+              try Self.recording(in: recording.folder) == recording else {
+            throw RecordingError.invalid("녹음이 변경됐거나 편집 중입니다. 목록을 새로 고친 뒤 다시 시도하세요.")
+        }
+    }
+
+    func trash(_ recording: SavedRecording, move: @Sendable (URL) throws -> Void) throws {
+        try validateChange(recording)
+        let index = RecordingImport.matchingLocation(for: recording.folder)
+        try move(recording.folder)
+        if let index { try? FileManager.default.removeItem(at: index) }
+    }
+
+    private static func moveExclusive(_ source: URL, to target: URL) throws {
+        guard source.path != target.path else { return }
+        // 대소문자를 구별하지 않는 볼륨에서도 제목의 대소문자를 바꿀 수 있게 한다.
+        if source.lastPathComponent.caseInsensitiveCompare(target.lastPathComponent) == .orderedSame,
+           let from = try? FileManager.default.attributesOfItem(atPath: source.path),
+           let to = try? FileManager.default.attributesOfItem(atPath: target.path),
+           let number = from[.systemFileNumber] as? UInt64, number == to[.systemFileNumber] as? UInt64 {
+            guard Darwin.rename(source.path, target.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } else if renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) != 0 {
+            if errno == EEXIST || errno == ENOTEMPTY {
+                throw RecordingError.invalid("같은 이름의 폴더나 파일이 있습니다. 다른 이름을 입력하세요.")
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     func rename(_ recording: SavedRecording, to proposed: String) throws -> SavedRecording {
-        try validateFolder(recording.folder)
-        guard !editing.contains(recording.folder) else { throw RecordingError.invalid("편집을 마친 뒤 이름을 바꿔주세요.") }
+        try validateChange(recording)
         let title = try Self.validTitle(proposed)
-        let target = recording.folder.appendingPathComponent("\(title).m4a")
+        guard title != "백업" else { throw RecordingError.invalid("‘백업’은 원본 보관 폴더 이름입니다.") }
+        let folder = baseFolder.appendingPathComponent(title, isDirectory: true)
+        let target = folder.appendingPathComponent("\(title).m4a")
         guard !Self.trackNames.contains(target.lastPathComponent) else {
             throw RecordingError.invalid("시스템·마이크는 트랙 이름으로 사용 중입니다. 다른 이름을 입력하세요.")
         }
-        guard target == recording.audio || target.lastPathComponent.caseInsensitiveCompare(Self.compactAudioName) != .orderedSame else {
+        guard target.lastPathComponent.caseInsensitiveCompare(Self.compactAudioName) != .orderedSame else {
             throw RecordingError.invalid("‘용량 줄인 버전’은 축소본 이름으로 사용합니다. 다른 이름을 입력하세요.")
         }
         let fm = FileManager.default
-        if target != recording.audio, fm.fileExists(atPath: target.path) {
-            throw RecordingError.invalid("같은 이름의 파일이 이미 있습니다.")
-        }
+        let source = folder.appendingPathComponent(recording.audio.lastPathComponent)
         let preservesTrack = Self.trackNames.contains(recording.audio.lastPathComponent)
-        if target != recording.audio {
-            if preservesTrack { try fm.copyItem(at: recording.audio, to: target) }
-            else { try fm.moveItem(at: recording.audio, to: target) }
-        }
+        try Self.moveExclusive(recording.folder, to: folder)
+        var audioChanged = false
         do {
-            try writeInfo(for: recording, title: title, audioFile: target.lastPathComponent, in: recording.folder)
-        } catch {
-            if target != recording.audio {
-                if preservesTrack { try? fm.removeItem(at: target) }
-                else { try? fm.moveItem(at: target, to: recording.audio) }
+            if target != source {
+                if preservesTrack { try fm.copyItem(at: source, to: target) }
+                else { try Self.moveExclusive(source, to: target) }
+                audioChanged = true
             }
+            try writeInfo(for: recording, title: title, audioFile: target.lastPathComponent, in: folder)
+        } catch {
+            if audioChanged {
+                if preservesTrack { try? fm.removeItem(at: target) }
+                else { try? Self.moveExclusive(target, to: source) }
+            }
+            try Self.moveExclusive(folder, to: recording.folder)
             throw error
         }
-        return try Self.recording(in: recording.folder)
+        RecordingImport.rememberRenamedFolder(folder)
+        return try Self.recording(in: folder)
     }
 
     func createCompactAudio(for recording: SavedRecording) async throws -> (originalBytes: Int, compactBytes: Int) {
@@ -279,7 +343,7 @@ actor RecordingStore {
 
     static func validTitle(_ proposed: String) throws -> String {
         var title = proposed.trimmingCharacters(in: .whitespacesAndNewlines)
-        if title.lowercased().hasSuffix(".m4a") { title = String(title.dropLast(4)) }
+        if title.lowercased().hasSuffix(".m4a") { title = String(title.dropLast(4)).trimmingCharacters(in: .whitespaces) }
         guard !title.isEmpty, !title.hasPrefix("."), title.utf8.count <= 180,
               title.rangeOfCharacter(from: CharacterSet(charactersIn: "/:\\").union(.controlCharacters)) == nil else {
             throw RecordingError.invalid("이름은 180바이트 이내로 입력하고 / : \\ 문자는 빼주세요.")
@@ -310,7 +374,7 @@ actor RecordingStore {
 
         if includingTracks {
             let offsetsFile = recording.folder.appendingPathComponent(".tracks.json")
-            let offsets = (try? Data(contentsOf: offsetsFile))
+            let offsets = (try? RecordingInfo.readMetadata(offsetsFile))
                 .flatMap { try? JSONDecoder().decode([String: Double].self, from: $0) } ?? [:]
             var updated: [String: Double] = [:]
             let absoluteStart = recording.mainOffset + start, absoluteEnd = recording.mainOffset + end
@@ -330,14 +394,20 @@ actor RecordingStore {
                 }
             }
             try JSONEncoder().encode(updated).write(to: stage.appendingPathComponent(".tracks.json"), options: .atomic)
-            for name in MeetingDocuments.derivedNames {
-                let derived = stage.appendingPathComponent(name)
-                if fm.fileExists(atPath: derived.path) { try fm.removeItem(at: derived) }
-            }
         }
+        // 두 자르기 방식 모두 편집 전 공유본과 문서는 ZIP에만 남긴다.
+        for name in MeetingDocuments.derivedNames + [Self.compactAudioName] {
+            let derived = stage.appendingPathComponent(name)
+            guard fm.fileExists(atPath: derived.path) else { continue }
+            guard try derived.resourceValues(forKeys: [.isDirectoryKey]).isDirectory != true else {
+                throw RecordingError.invalid("편집할 파일과 같은 이름의 폴더가 있습니다. \(name)을 확인하세요.")
+            }
+            try fm.removeItem(at: derived)
+        }
+        try RecordingBookmarks.trim(in: stage, start: start, end: end)
         try writeInfo(for: recording, title: recording.title, audioFile: mainName, in: stage,
                       offset: includingTracks ? 0 : recording.mainOffset + start,
-                      outdated: recording.transcriptOutdated || includingTracks)
+                      editID: UUID())
         // 백업 생성과 무결성 검사가 성공해야만 원본 폴더와 편집본을 원자적으로 교환한다.
         _ = try backups.create(for: recording.folder)
         guard renameatx_np(AT_FDCWD, stage.path, AT_FDCWD, recording.folder.path, UInt32(RENAME_SWAP)) == 0 else {
@@ -416,7 +486,7 @@ actor RecordingStore {
         return seconds
     }
 
-    private static func export(_ input: URL, start: Double, end: Double, to output: URL) async throws {
+    static func export(_ input: URL, start: Double, end: Double, to output: URL) async throws {
         let asset = AVURLAsset(url: input)
         guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough),
               session.supportedFileTypes.contains(.m4a) else {
@@ -431,16 +501,23 @@ actor RecordingStore {
     private func validateFolder(_ folder: URL) throws {
         let root = baseFolder.resolvingSymlinksInPath().standardizedFileURL
         guard folder.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL == root,
+              folder.standardizedFileURL.deletingLastPathComponent() == root,
+              try FileManager.default.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType == .typeDirectory,
               folder.lastPathComponent != "백업", !folder.lastPathComponent.hasPrefix(".") else {
             throw RecordingError.invalid("회의녹음 안의 녹음 폴더만 편집할 수 있습니다.")
         }
+        guard !RecordingRecovery.isPending(in: folder) else {
+            throw RecordingError.invalid("복구 원본이 남아 있습니다. 앱을 다시 실행해 복구한 뒤 편집하세요.")
+        }
+        try DocumentTransaction.repair(in: folder)
     }
 
     private func writeInfo(for recording: SavedRecording, title: String, audioFile: String, in folder: URL,
-                           offset: Double? = nil, outdated: Bool? = nil) throws {
+                           offset: Double? = nil, editID: UUID? = nil) throws {
         let info = RecordingInfo(title: title, audioFile: audioFile, createdAt: recording.createdAt,
                                  mainOffset: offset ?? recording.mainOffset,
-                                 transcriptOutdated: outdated ?? recording.transcriptOutdated)
+                                 transcriptOutdated: editID != nil || recording.transcriptOutdated,
+                                 editID: editID ?? recording.editID)
         try JSONEncoder().encode(info).write(to: folder.appendingPathComponent(RecordingInfo.fileName), options: .atomic)
     }
 }

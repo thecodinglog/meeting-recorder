@@ -33,6 +33,15 @@ private struct RecordingFixture {
 }
 
 struct RecordingStoreTests {
+    @Test func metadataReadsRejectOversizedFiles() throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let file = f.folder.appendingPathComponent(".tracks.json")
+        #expect(try RecordingInfo.readMetadata(file) == Data(contentsOf: file))
+        try Data(count: 1_024 * 1_024 + 1).write(to: file)
+        #expect(throws: RecordingError.self) { try RecordingInfo.readMetadata(file) }
+    }
+
     @Test func transcriptionTrackUsesItsOwnFileAndTimelineOffset() async throws {
         let f = try RecordingFixture()
         defer { f.remove() }
@@ -44,8 +53,8 @@ struct RecordingStoreTests {
                 #expect(start == offset)
             }
         }
-        try FileManager.default.removeItem(at: f.folder.appendingPathComponent("마이크.m4a"))
-        #expect(TranscriptionTrack.availableTracks(in: [f.folder]) == [.full, .system])
+        try FileManager.default.removeItem(at: renamed.folder.appendingPathComponent("마이크.m4a"))
+        #expect(TranscriptionTrack.availableTracks(in: [renamed.folder]) == [.full, .system])
         await #expect(throws: RecordingError.self) {
             try await renamed.withTranscriptionAudio(.microphone) { _, _ in }
         }
@@ -177,7 +186,9 @@ struct RecordingStoreTests {
         let reopened = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
         await reopened.refresh()
         #expect(reopened.transcripts == library.transcripts)
-        try FileManager.default.removeItem(at: transcript)
+        let relocated = try #require(library.transcripts.first?.url)
+        #expect(relocated.deletingLastPathComponent().lastPathComponent == "Renamed meeting")
+        try FileManager.default.removeItem(at: relocated)
         library.refreshTranscripts()
         #expect(library.transcripts.isEmpty)
     }
@@ -376,11 +387,14 @@ struct RecordingStoreTests {
         let item = try await store.rename(f.item(), to: "신사업 기획 회의.m4a")
         #expect(item.title == "신사업 기획 회의")
         #expect(item.audio.lastPathComponent == "신사업 기획 회의.m4a")
+        #expect(item.folder.lastPathComponent == item.title)
+        #expect(!FileManager.default.fileExists(atPath: f.folder.path))
+        #expect(FileManager.default.fileExists(atPath: item.audio.path))
         #expect(!FileManager.default.fileExists(atPath: f.folder.appendingPathComponent("전체.m4a").path))
         let reloaded = try await store.list().first
         #expect(reloaded == item)
-        #expect(FileManager.default.fileExists(atPath: f.folder.appendingPathComponent("마이크.m4a").path))
-        for invalid in ["../바깥", "", "시스템", "마이크", "bad/name", ".숨김"] {
+        #expect(FileManager.default.fileExists(atPath: item.folder.appendingPathComponent("마이크.m4a").path))
+        for invalid in ["../바깥", "", "시스템", "마이크", "bad/name", ".숨김", "백업", "용량 줄인 버전"] {
             await #expect(throws: (any Error).self) { _ = try await store.rename(item, to: invalid) }
         }
         #expect(try await store.list().first == item)
@@ -401,5 +415,210 @@ struct RecordingStoreTests {
         #expect(FileManager.default.fileExists(atPath: recent.path))
         #expect(FileManager.default.fileExists(atPath: unrelated.path))
         #expect(try backups.removeExpired(now: now) == 0)
+    }
+}
+
+extension RecordingStoreTests {
+    @Test(arguments: [false, true])
+    func trimmingArchivesPreviousDocumentsAndShareCopy(includingTracks: Bool) async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let recording = try f.item()
+        // 짧은 AAC는 파일 헤더 크기가 절감량보다 클 수 있다.
+        try FileManager.default.removeItem(at: recording.audio)
+        try RecordingFixture.audio(recording.audio, seconds: 12)
+        let compact = f.folder.appendingPathComponent(RecordingStore.compactAudioName)
+        _ = try await f.store.createCompactAudio(for: recording)
+        let old = try Data(contentsOf: compact)
+        let document = TranscriptDocument(title: "회의", segments: [
+            .init(start: 0.1, end: 0.9, speaker: "화자", text: "삭제 구간"),
+            .init(start: 1.1, end: 2.1, speaker: "화자", text: "남긴 구간")
+        ], track: .full)
+        _ = try MeetingDocuments.saveTranscript(document, in: f.folder)
+        let item = try await f.store.trim(recording, start: 1, end: 10, includingTracks: includingTracks)
+        #expect(item.transcriptOutdated)
+        #expect(!FileManager.default.fileExists(atPath: compact.path))
+        #expect(MeetingDocuments.transcriptURL(in: f.folder) == nil)
+        #expect(throws: RecordingError.self) { try MeetingDocuments.load(in: f.folder, title: item.title) }
+        try await item.withTranscriptionAudio(.system) { file, offset in
+            let length = try await RecordingStore.duration(file)
+            #expect(abs(length - 3) < 0.07)
+            #expect(offset == (includingTracks ? 0 : 1))
+        }
+        if !includingTracks {
+            #expect(abs(try await RecordingStore.duration(f.folder.appendingPathComponent("시스템.m4a")) - 3.5) < 0.07)
+        }
+        let backup = f.root.appendingPathComponent("백업")
+        let zip = try #require(FileManager.default.contentsOfDirectory(at: backup, includingPropertiesForKeys: nil)
+            .first { $0.pathExtension == "zip" })
+        let restored = f.root.appendingPathComponent("복원")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        process.arguments = ["-x", "-k", zip.path, restored.path]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+        #expect(try Data(contentsOf: restored.appendingPathComponent(f.folder.lastPathComponent)
+            .appendingPathComponent(RecordingStore.compactAudioName)) == old)
+        _ = try await f.store.createCompactAudio(for: item)
+        #expect(abs(try await RecordingStore.duration(compact) - 9) < 0.1)
+    }
+
+    @Test func pendingJournalBlocksEdits() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let journal = f.folder.appendingPathComponent(RecordingJournal.directoryName)
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+        let item = try f.item()
+        await #expect(throws: RecordingError.self) {
+            _ = try await f.store.trim(item, start: 1, end: 3, includingTracks: true)
+        }
+        await #expect(throws: RecordingError.self) { _ = try await f.store.rename(item, to: "제목") }
+        #expect(abs(try await RecordingStore.duration(item.audio) - 4) < 0.05)
+        #expect(RecordingRecovery.isPending(in: f.folder))
+    }
+}
+
+extension RecordingStoreTests {
+    @Test func renameChecksFolderAndFileConflictsAndRollsBack() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let store = f.store
+        let original = try f.item()
+        let other = f.root.appendingPathComponent("계약 회의")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let collision = f.folder.appendingPathComponent("일정.m4a")
+        try Data([5, 7]).write(to: collision)
+        for name in ["계약 회의", "일정"] {
+            await #expect(throws: RecordingError.self) { try await store.rename(original, to: name) }
+        }
+        #expect(try Data(contentsOf: collision) == Data([5, 7]))
+        #expect(try f.item() == original)
+        let renamed = try await store.rename(original, to: "Plan")
+        let changedCase = try await store.rename(renamed, to: "PLAN")
+        #expect(changedCase.folder.lastPathComponent == "PLAN")
+        #expect(changedCase.audio.lastPathComponent == "PLAN.m4a")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: f.root.path).contains("PLAN"))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: changedCase.folder.path).contains("PLAN.m4a"))
+    }
+
+    @Test @MainActor func multipleSelectionTrashPreflightsAllFoldersAndClearsPlayback() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let fm = FileManager.default
+        let second = f.root.appendingPathComponent("두번째")
+        let trash = f.root.appendingPathComponent(".테스트휴지통")
+        try fm.createDirectory(at: trash, withIntermediateDirectories: false)
+        try fm.copyItem(at: f.folder, to: second)
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        let items = library.items
+        #expect(items.count == 2)
+        var events = Set<URL>()
+        library.onRemove = { events.insert($0.folder) }
+        let move: @Sendable (URL) throws -> Void = { location in
+            try FileManager.default.moveItem(at: location, to: trash.appendingPathComponent(location.lastPathComponent))
+        }
+        let blocked = try #require(items.last)
+        library.canModifyRecording = { $0 != blocked.folder }
+        #expect(await library.moveToTrash(items, move: move).isEmpty)
+        library.canModifyRecording = nil
+        let journal = blocked.folder.appendingPathComponent(RecordingJournal.directoryName)
+        try fm.createDirectory(at: journal, withIntermediateDirectories: false)
+        #expect(await library.moveToTrash(items, move: move).isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: trash.path).isEmpty)
+        try fm.removeItem(at: journal)
+        #expect(await library.moveToTrash(items, move: move).count == 2)
+        #expect(events == Set(items.map(\.folder)))
+        #expect(library.items.isEmpty)
+        #expect(library.transcripts.isEmpty)
+        #expect(library.selected == nil)
+        #expect(library.duration == 0)
+        #expect(!library.isBusy)
+        #expect(try fm.contentsOfDirectory(atPath: trash.path).count == 2)
+        for item in items {
+            let moved = trash.appendingPathComponent(item.folder.lastPathComponent)
+            #expect(try String(contentsOf: moved.appendingPathComponent("회의록.txt"), encoding: .utf8) == "원본 회의록")
+        }
+    }
+
+    @Test @MainActor func trashFailureAndStaleFolderSelectionKeepOriginal() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        let old = try #require(library.selected)
+        let moved = await library.moveToTrash([old]) { _ in throw CocoaError(.fileWriteNoPermission) }
+        #expect(moved.isEmpty)
+        #expect(library.selected == old)
+        #expect(library.duration > 0)
+        let previous = f.root.appendingPathComponent(".old")
+        try FileManager.default.moveItem(at: old.folder, to: previous)
+        try FileManager.default.copyItem(at: previous, to: old.folder)
+        let stale = await library.moveToTrash([old]) { _ in Issue.record("교체된 폴더를 이동하려고 했습니다.") }
+        #expect(stale.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: old.audio.path))
+        #expect(library.selected?.folderNumber != old.folderNumber)
+    }
+
+    @Test @MainActor func bookmarksPersistAcrossRenameAndBothTrimModes() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let bookmarks = RecordingBookmarks()
+        bookmarks.begin(folder: f.folder, useShortcut: false)
+        bookmarks.add(elapsed: 3)
+        bookmarks.note = "결정 사항"
+        bookmarks.add(elapsed: 12)
+        bookmarks.end()
+        bookmarks.add(elapsed: 13)
+        #expect(try RecordingBookmarks.read(in: f.folder).map(\.time) == [0, 2])
+        let store = f.store
+        let renamed = try await store.rename(f.item(), to: "책갈피 회의")
+        let cut = try await store.trim(renamed, start: 1, end: 3.75, includingTracks: false)
+        #expect(try RecordingBookmarks.read(in: cut.folder).map(\.time) == [1])
+        #expect(RecordingBookmarks.prompt(in: cut.folder) == "[00:00:02] 결정 사항")
+        let cutAgain = try await store.trim(cut, start: 0.5, end: 2.1, includingTracks: true)
+        #expect(try RecordingBookmarks.read(in: cutAgain.folder).map(\.time) == [0.5])
+        #expect(RecordingBookmarks.prompt(in: cutAgain.folder) == "[00:00:00] 결정 사항")
+    }
+}
+
+extension RecordingStoreTests {
+    @Test @MainActor func existingTitleCanBeAppliedToLegacyFolder() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let previous = try f.item()
+        let oldName = "기존 녹음"
+        let file = f.folder.appendingPathComponent("\(oldName).m4a")
+        try FileManager.default.moveItem(at: previous.audio, to: file)
+        let info = RecordingInfo(title: oldName, audioFile: file.lastPathComponent, createdAt: previous.createdAt)
+        try JSONEncoder().encode(info).write(to: f.folder.appendingPathComponent(RecordingInfo.fileName))
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        #expect(library.canApplyName)
+        await library.rename()
+        #expect(library.selected?.folder.lastPathComponent == oldName)
+        #expect(library.selected?.audio.lastPathComponent == file.lastPathComponent)
+        #expect(!library.canApplyName)
+    }
+
+    /// 명시적으로 요청한 로컬 점검에서만 임시 녹음 폴더를 Finder 휴지통으로 옮겼다가 꺼낸다.
+    @Test func syntheticFinderTrashProbe() async throws {
+        guard ProcessInfo.processInfo.environment["MR_TRASH_PROBE"] == "1" else { return }
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let store = f.store
+        let item = try await store.rename(f.item(), to: "MeetingRecorder-Test-\(UUID().uuidString)")
+        let restored = f.root.appendingPathComponent(".restored")
+        let original = try Data(contentsOf: item.audio)
+        try await store.trash(item) { folder in
+            var result: NSURL?
+            try FileManager.default.trashItem(at: folder, resultingItemURL: &result)
+            let output = try #require(result as URL?)
+            try FileManager.default.moveItem(at: output, to: restored)
+        }
+        #expect(!FileManager.default.fileExists(atPath: item.folder.path))
+        #expect(try Data(contentsOf: restored.appendingPathComponent(item.audio.lastPathComponent)) == original)
+        #expect(try String(contentsOf: restored.appendingPathComponent("회의록.txt"), encoding: .utf8) == "원본 회의록")
     }
 }

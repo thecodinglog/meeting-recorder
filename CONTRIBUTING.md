@@ -18,6 +18,20 @@ git diff --check
 
 `swift test`는 합성 오디오를 만들며 실제 마이크나 통화 소리를 녹음하지 않습니다. `--selftest`와 `--lifecycle-check`는 실제 장치를 사용하는 앱 실행 옵션이므로 CI에 넣지 않습니다. 녹음 경로를 변경했다면 동의를 받은 환경에서 시스템 소리·마이크·저장·재생을 별도로 확인해 주세요.
 
+### 합성 오디오로 자원 사용량 측정
+
+```sh
+MR_AUDIO_PROBE=realtime swift test -c release --jobs 2 --filter syntheticResourceProbe
+MR_AUDIO_PROBE=burst swift test -c release --jobs 2 --filter syntheticResourceProbe
+MR_AUDIO_PROBE=whisper swift test -c release --jobs 2 --filter syntheticResourceProbe
+```
+
+`realtime`은 마이크와 시스템 입력을 30초간 실시간으로 보내고, `burst`는 30초 분량을 한 트랙에 연속으로 보냅니다. 두 경우 모두 저장한 파일의 길이를 검사합니다. 실시간 입력의 한 코어 기준 평균 CPU 사용률은 `captureCPUSeconds / 30 × 100`입니다. `peakRSSMiB`는 테스트 프로세스의 최대 상주 메모리입니다. 앱 화면과 실제 오디오 장치의 비용은 별도로 측정하세요. `whisper`는 설치된 로컬 모델에 합성 오디오 6초를 전달하고 자식 프로세스의 사용량을 따로 출력합니다.
+
+### 휴지통 이동 검증
+
+기본 테스트는 임시 폴더 안에서 휴지통 이동과 실패를 모의합니다. `MR_TRASH_PROBE=1 swift test --jobs 2 --filter syntheticFinderTrashProbe`는 고유한 이름으로 만든 합성 녹음 한 개를 실제 Finder 휴지통에 넣었다가 반환받은 경로에서 즉시 꺼냅니다. 원본과 오디오·문서 내용을 비교한 뒤 테스트 폴더를 정리합니다.
+
 ## 코드 구성
 
 - `Sources/AudioCapture.swift`, `AudioSink.swift`, `Mixer.swift`: 오디오 수집·저장·믹싱

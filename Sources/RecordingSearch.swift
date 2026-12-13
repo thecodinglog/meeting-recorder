@@ -5,6 +5,30 @@ struct RecordingSearchHit: Sendable {
     let source: String
 }
 
+/// 목록과 개별 발화에 같은 띄어쓰기·오타 허용 기준을 적용한다.
+struct RecordingTextQuery {
+    private let phrase: String
+    private let terms: [SearchTerm]
+    private let timeQuery: Bool
+    var isEmpty: Bool { terms.isEmpty }
+
+    init(_ query: String) {
+        let words = SearchField.words(in: query)
+        phrase = words.joined()
+        terms = Set(words).map(SearchTerm.init)
+        timeQuery = query.contains(":") &&
+            words.allSatisfy { $0 == "오전" || $0 == "오후" || $0.allSatisfy(\.isNumber) }
+    }
+
+    func matches(_ text: String) throws -> Bool {
+        try autoreleasepool { try score(SearchField(text)) != nil }
+    }
+
+    fileprivate func score(_ field: SearchField) throws -> Int? {
+        try field.score(phrase: phrase, terms: terms, exactPhrase: timeQuery)
+    }
+}
+
 /// 목록과 문서가 바뀐 경우에만 파일 상태를 확인하고, 변경된 문서만 다시 색인한다.
 actor RecordingSearchIndex {
     private struct FileStamp: Equatable {
@@ -30,6 +54,9 @@ actor RecordingSearchIndex {
         static func load(_ stamp: FileStamp?, previous: Self?) -> Self? {
             guard let stamp else { return nil }
             if previous?.stamp == stamp { return previous }
+            if (stamp.size ?? 0) > 512 * 1_024 {
+                return Self(stamp: stamp, field: SearchField(largeDocument: stamp.url))
+            }
             guard let text = try? String(contentsOf: stamp.url, encoding: .utf8) else { return nil }
             return Self(stamp: stamp, field: SearchField(text))
         }
@@ -41,6 +68,7 @@ actor RecordingSearchIndex {
         let transcript: Document?
         let minutes: Document?
         let revision: UUID
+        var documentBytes: Int { (transcript?.stamp.size ?? 0) + (minutes?.stamp.size ?? 0) }
 
         init(_ item: SavedRecording, previous: Self?, revision: UUID) {
             recording = item
@@ -69,22 +97,25 @@ actor RecordingSearchIndex {
 
     private var entries: [URL: Entry] = [:]
     private var lastRevision: UUID?
+    private let cacheLimit: Int
+    private(set) var cachedBytes = 0
+
+    init(cacheLimit: Int = 4 * 1_024 * 1_024) {
+        self.cacheLimit = cacheLimit
+    }
 
     func search(_ query: String, in recordings: [SavedRecording], revision: UUID) throws -> [RecordingSearchHit] {
-        let terms = SearchField.words(in: query)
-        if terms.isEmpty {
+        let matcher = RecordingTextQuery(query)
+        if matcher.isEmpty {
             return query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? recordings.map { RecordingSearchHit(recording: $0, source: "") } : []
         }
         if lastRevision != revision {
             let folders = Set(recordings.map(\.folder))
             entries = entries.filter { folders.contains($0.key) }
+            cachedBytes = entries.values.reduce(0) { $0 + $1.documentBytes }
             lastRevision = revision
         }
-        let phrase = terms.joined()
-        let uniqueTerms = Set(terms).map(SearchTerm.init)
-        let timeQuery = query.contains(":") &&
-            terms.allSatisfy { $0 == "오전" || $0 == "오후" || $0.allSatisfy(\.isNumber) }
         var results: [(score: Int, order: Int, hit: RecordingSearchHit)] = []
         for (order, recording) in recordings.enumerated() {
             try Task.checkCancellation()
@@ -93,8 +124,15 @@ actor RecordingSearchIndex {
             if let previous, previous.revision == revision, previous.recording == recording {
                 entry = previous
             } else {
-                entry = Entry(recording, previous: previous, revision: revision)
-                entries[recording.folder] = entry
+                entry = autoreleasepool { Entry(recording, previous: previous, revision: revision) }
+                if let removed = entries.removeValue(forKey: recording.folder) {
+                    cachedBytes -= removed.documentBytes
+                }
+                // 최신 문서부터 보관하고 한도를 넘는 항목은 이번 검색에서만 사용한다.
+                if entries.count < 512, cachedBytes + entry.documentBytes <= cacheLimit {
+                    entries[recording.folder] = entry
+                    cachedBytes += entry.documentBytes
+                }
             }
             var best = 0
             var source = ""
@@ -102,7 +140,7 @@ actor RecordingSearchIndex {
                                           (entry.transcript?.field, "전사", 0),
                                           (entry.minutes?.field, "회의록", 1)] {
                 guard best < 100 + bonus, let field,
-                      let score = try field.score(phrase: phrase, terms: uniqueTerms, exactPhrase: timeQuery) else { continue }
+                      let score = try matcher.score(field) else { continue }
                 if score + bonus > best {
                     best = score + bonus
                     source = label
@@ -160,11 +198,19 @@ private struct SearchTerm {
 private struct SearchField {
     let compact: String
     let wordsByLength: [Int: [String]]
+    private let largeDocument: URL?
 
     init(_ text: String) {
+        largeDocument = nil
         let words = Self.words(in: text)
         compact = words.joined()
         wordsByLength = Dictionary(grouping: Set(words), by: { $0.unicodeScalars.count })
+    }
+
+    init(largeDocument: URL) {
+        self.largeDocument = largeDocument
+        compact = ""
+        wordsByLength = [:]
     }
 
     static func words(in text: String) -> [String] {
@@ -197,6 +243,9 @@ private struct SearchField {
     }
 
     func score(phrase: String, terms: [SearchTerm], exactPhrase: Bool) throws -> Int? {
+        if let largeDocument {
+            return try Self.scan(largeDocument, phrase: phrase, terms: terms, exactPhrase: exactPhrase)
+        }
         if compact.range(of: phrase, options: .literal) != nil { return 100 }
         if exactPhrase { return nil }
         var fuzzyMatches = 0
@@ -219,5 +268,33 @@ private struct SearchField {
             fuzzyMatches += 1
         }
         return fuzzyMatches == 0 ? 85 : 70 - 10 * fuzzyMatches / terms.count
+    }
+
+    // 긴 문서의 색인은 한 블록씩 버린다. 경계의 한글과 날짜는 다음 블록에서도 확인한다.
+    private static func scan(_ url: URL, phrase: String, terms: [SearchTerm], exactPhrase: Bool) throws -> Int? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var overlap = Data()
+        var found = Set<String>()
+        var fuzzy = Set<String>()
+        while let block = try handle.read(upToCount: 128 * 1_024), !block.isEmpty {
+            try Task.checkCancellation()
+            overlap.append(block)
+            let field = autoreleasepool { SearchField(String(decoding: overlap, as: UTF8.self)) }
+            if field.compact.range(of: phrase, options: .literal) != nil { return 100 }
+            overlap = Data(overlap.suffix(4_096))
+            if exactPhrase { continue }
+            for term in terms where !found.contains(term.text) {
+                if field.compact.range(of: term.text, options: .literal) != nil {
+                    found.insert(term.text)
+                    fuzzy.remove(term.text)
+                } else if !fuzzy.contains(term.text),
+                          try field.score(phrase: term.text, terms: [term], exactPhrase: false) != nil {
+                    fuzzy.insert(term.text)
+                }
+            }
+        }
+        guard found.count + fuzzy.count == terms.count else { return nil }
+        return fuzzy.isEmpty ? 85 : 70 - 10 * fuzzy.count / terms.count
     }
 }

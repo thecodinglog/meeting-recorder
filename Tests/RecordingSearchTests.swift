@@ -104,3 +104,23 @@ struct RecordingSearchTests {
         #expect(try await index.search("오전 8:09", in: items, revision: revision).isEmpty)
     }
 }
+
+extension RecordingSearchTests {
+    @Test func cacheLimitKeepsLargeFilesSearchableAcrossBlocks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let small = try item("회의", in: root)
+        let big = try item("장기 회의", in: root)
+        let text = "시작 " + String(repeating: " ", count: 128 * 1024 - 10) + "장기계획 " +
+            String(repeating: " ", count: 512 * 1024) + "마무리"
+        try text.write(to: big.folder.appendingPathComponent(MeetingDocuments.transcriptName), atomically: true, encoding: .utf8)
+        try "검토".write(to: small.folder.appendingPathComponent(MeetingDocuments.minutesName), atomically: true, encoding: .utf8)
+        let index = RecordingSearchIndex(cacheLimit: 16)
+        let revision = UUID()
+        for phrase in ["마무리", "장기계획", "마무리 시작"] {
+            let hits = try await index.search(phrase, in: [small, big], revision: revision)
+            #expect(hits.map(\.recording.folder) == [big.folder])
+            #expect(await index.cachedBytes == "검토".utf8.count)
+        }
+    }
+}

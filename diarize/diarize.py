@@ -24,14 +24,23 @@ THRESHOLD = 0.6
 ASSIGN_SIMILARITY = 1 - THRESHOLD
 ASSIGN_MARGIN = 0.05
 DEFAULT_MAX_SPEAKERS = 10
+MAX_ANCHORS = 2048
 
 
-def load_wav(path):
-    with wave.open(path, "rb") as f:
-        if (f.getframerate(), f.getnchannels(), f.getsampwidth()) != (SAMPLE_RATE, 1, 2):
+class WavClips:
+    """현재 발화에 필요한 최대 15초만 읽는다."""
+    def __init__(self, stream):
+        if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (SAMPLE_RATE, 1, 2):
             raise ValueError("16kHz 모노 PCM16 WAV가 필요합니다.")
-        data = f.readframes(f.getnframes())
-    return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768
+        self.stream = stream
+
+    def __len__(self):
+        return self.stream.getnframes()
+
+    def __getitem__(self, span):
+        self.stream.setpos(span.start)
+        data = self.stream.readframes(span.stop - span.start)
+        return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768
 
 
 def load_model(ckpt):
@@ -97,13 +106,17 @@ def cluster_embeddings(vectors, durations, max_speakers=DEFAULT_MAX_SPEAKERS):
     anchors = np.flatnonzero(valid & (durations >= ANCHOR_SECONDS))
     if not len(anchors):
         return labels, ["충분한 길이의 발화가 없어 화자를 확인하지 못했습니다."]
+    messages = []
+    # 계층 군집화의 거리 행렬은 발화 수의 제곱에 비례한다. 나머지 발화도 아래에서 모두 배정한다.
+    if len(anchors) > MAX_ANCHORS:
+        anchors = anchors[np.linspace(0, len(anchors) - 1, MAX_ANCHORS, dtype=int)]
+        messages.append(f"긴 녹음에서 발화 {MAX_ANCHORS}개를 고르게 뽑아 화자 후보를 찾았습니다.")
     clusters = (fcluster(linkage(normalized[anchors], method="average", metric="cosine"),
                          THRESHOLD, "distance") if len(anchors) > 1 else np.ones(1, dtype=int))
     groups = [anchors[clusters == c] for c in np.unique(clusters)]
     # 한두 마디의 흔들린 특징이 별도 인물로 늘어나는 것을 막는다.
     groups = [g for g in groups if durations[g].sum() >= MIN_CLUSTER_SECONDS]
     groups.sort(key=lambda g: (-float(durations[g].sum()), int(g[0])))
-    messages = []
     if len(groups) > max_speakers:
         messages.append(f"화자 후보가 상한 {max_speakers}명을 넘었습니다. 불확실한 발화는 미확인으로 남겼습니다.")
     groups = groups[:max_speakers]
@@ -112,7 +125,7 @@ def cluster_embeddings(vectors, durations, max_speakers=DEFAULT_MAX_SPEAKERS):
     # 군집의 대표 발화를 쓴다. 겹치는 말 하나가 평균을 끌어당겨 별도 화자를
     # 흡수하지 않도록, 다른 발화들과 가장 일관된 실제 특징을 선택한다.
     centers = np.stack([normalized[g[np.argmax(
-        (normalized[g] @ normalized[g].T) @ durations[g])]] for g in groups])
+        normalized[g] @ (normalized[g].T @ durations[g]))]] for g in groups])
     scores = normalized @ centers.T
     for i in np.flatnonzero(valid):
         ranked = np.argsort(scores[i])
@@ -156,11 +169,12 @@ def main():
     import torch
     from speechbrain.lobes.features import Fbank
 
-    torch.set_num_threads(4)
-    audio = load_wav(args.wav)
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
     with open(args.segments, encoding="utf-8") as f:
         segments = json.load(f)
-    result = diarize(audio, segments, load_model(args.checkpoint), Fbank(n_mels=80), args.max_speakers)
+    with wave.open(args.wav, "rb") as stream:
+        result = diarize(WavClips(stream), segments, load_model(args.checkpoint), Fbank(n_mels=80), args.max_speakers)
     print(json.dumps(result, ensure_ascii=False))
 
 

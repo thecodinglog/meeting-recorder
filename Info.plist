@@ -26,5 +26,7 @@
 	<string>회의 중 내 목소리를 함께 녹음합니다.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>회의와 전화 통화 중 맥에서 들리는 상대방 소리를 녹음합니다.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>선택한 회의 할 일을 미리 알림에 추가합니다.</string>
 </dict>
 </plist>

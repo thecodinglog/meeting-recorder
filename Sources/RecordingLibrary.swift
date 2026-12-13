@@ -19,6 +19,7 @@ final class RecordingLibrary: ObservableObject {
     private var completedTranscripts: Set<URL> = []
     var isBrowsingRecordings = false
     var activeRecordingFolder: URL?
+    private(set) var removingFolders = Set<URL>()
     var canModifyRecording: ((URL) -> Bool)?
 
     private func canModify(_ recording: SavedRecording) -> Bool {
@@ -44,11 +45,18 @@ final class RecordingLibrary: ObservableObject {
     @Published private(set) var isLoading = false
     @Published var message: String?
     @Published var name = ""
+    var canApplyName: Bool {
+        guard let selected else { return false }
+        return name != selected.title || selected.folder.lastPathComponent != selected.title
+    }
     @Published var trimStart: Double = 0
     @Published var trimEnd: Double = 0
     @Published private(set) var waveform: [Float] = []
+    @Published private(set) var bookmarks: [RecordingBookmark] = []
     @Published private(set) var isLoadingWaveform = false
     var onChange: ((SavedRecording, SavedRecording) -> Void)?
+    var beforeFolderChange: (() throws -> Void)?
+    var onRemove: ((SavedRecording) -> Void)?
 
     @Published private(set) var baseFolder: URL
     private var stores: [URL: RecordingStore]
@@ -101,7 +109,8 @@ final class RecordingLibrary: ObservableObject {
             catch { audioLog.error("저장 폴더 조회 실패: \(error.localizedDescription, privacy: .public)") }
         }
         guard generation == refreshGeneration else { return }
-        items = found.filter { $0.folder != activeRecordingFolder }.sorted { $0.createdAt > $1.createdAt }
+        items = found.filter { $0.folder != activeRecordingFolder && !removingFolders.contains($0.folder) }
+            .sorted { $0.createdAt > $1.createdAt }
         refreshTranscripts()
         let desired = (folder ?? selected?.folder)?.resolvingSymlinksInPath().standardizedFileURL
         if let item = items.first(where: { $0.folder == desired }) ?? items.first,
@@ -187,6 +196,7 @@ final class RecordingLibrary: ObservableObject {
         selectionGeneration = generation
         selected = item
         name = item.title
+        bookmarks = (try? RecordingBookmarks.read(in: item.folder)) ?? []
         isLoading = true
         message = nil
         do {
@@ -351,8 +361,91 @@ final class RecordingLibrary: ObservableObject {
         return RecordingStore.trackNames.contains { FileManager.default.fileExists(atPath: selected.folder.appendingPathComponent($0).path) }
     }
 
+    func saveBookmark(_ mark: RecordingBookmark, removing: Bool = false) {
+        guard let selected, canModify(selected), !isBusy, !isLoading else { return }
+        do {
+            var updated = try RecordingBookmarks.read(in: selected.folder)
+            updated.removeAll { $0.id == mark.id }
+            if !removing {
+                updated.append(mark)
+                updated.sort { $0.time < $1.time }
+            }
+            try RecordingBookmarks.save(updated, in: selected.folder)
+            bookmarks = updated
+        } catch { message = error.localizedDescription }
+    }
+
+    func exportClip(to destination: URL) async -> Bool {
+        guard let selected, canModify(selected), !isBusy, canTrim else { return false }
+        pause()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            try await TranscriptClip.export(selected, start: trimStart, end: trimEnd, to: destination,
+                                            managedFolders: Array(stores.keys))
+            message = "선택한 구간을 \(destination.lastPathComponent)에 저장했습니다."
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
+    }
+
+    func canRemove(_ recordings: [SavedRecording]) -> Bool {
+        !isBusy && !recordings.isEmpty && recordings.allSatisfy { item in
+            canModify(item) && !stores.keys.contains(where: {
+                $0 == item.folder || $0.path.hasPrefix(item.folder.path + "/")
+            })
+        }
+    }
+
+    /// 모든 항목을 먼저 확인하고, 중간에 볼륨 연결이 끊기면 이동하지 못한 항목을 남긴다.
+    @discardableResult
+    func moveToTrash(_ recordings: [SavedRecording],
+                     move: @escaping @Sendable (URL) throws -> Void = {
+                         try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+                     }) async -> Set<URL> {
+        let ids = Set(recordings.map(\.folder))
+        guard canRemove(recordings), ids.count == recordings.count, ids.isSubset(of: Set(items.map(\.folder))) else {
+            message = "녹음이나 작업이 끝난 뒤 목록을 새로 고치고 다시 선택하세요."
+            return []
+        }
+        isBusy = true
+        removingFolders = ids
+        var removed = Set<URL>()
+        var failure: String?
+        let previous = selected?.folder
+        let previousIndex = items.firstIndex { $0.folder == previous } ?? 0
+        do {
+            try beforeFolderChange?()
+            for item in recordings {
+                try await store(for: item).validateChange(item)
+            }
+            if let previous, ids.contains(previous) { unload() }
+            for item in recordings {
+                guard canModify(item) else { throw RecordingError.invalid("‘\(item.title)’에 진행 중인 작업이 있습니다.") }
+                try await store(for: item).trash(item, move: move)
+                removed.insert(item.folder)
+                onRemove?(item)
+            }
+        } catch { failure = error.localizedDescription }
+        removingFolders = []
+        isBusy = false
+        let remaining = items.filter { !removed.contains($0.folder) }
+        let next = remaining.isEmpty ? nil : remaining[min(previousIndex, remaining.count - 1)].folder
+        await refresh(select: previous.flatMap { removed.contains($0) ? next : $0 })
+        if let failure {
+            message = "\(recordings.count)개 중 \(removed.count)개를 휴지통으로 옮겼습니다. \(failure)"
+        } else {
+            message = "녹음 \(removed.count)개를 휴지통으로 옮겼습니다."
+        }
+        return removed
+    }
+
     func rename() async {
-        guard let original = selected, canModify(original), !isBusy, name != original.title else { return }
+        guard let original = selected, canModify(original), !isBusy, canApplyName else { return }
+        do { try beforeFolderChange?() }
+        catch { message = error.localizedDescription; return }
         isBusy = true
         let previous = position
         unload()
@@ -362,7 +455,7 @@ final class RecordingLibrary: ObservableObject {
             onChange?(original, updated)
             await refresh(select: updated.folder)
             seek(to: previous)
-            message = "녹음 이름을 바꿨습니다."
+            message = "녹음 폴더와 전체 파일의 이름을 바꿨습니다."
         } catch {
             isBusy = false
             await select(original)
@@ -401,7 +494,7 @@ final class RecordingLibrary: ObservableObject {
             await refresh(select: updated.folder)
             message = includingTracks
                 ? "전체와 개별 트랙을 함께 잘랐습니다. 기존 회의록을 포함한 원본은 백업에 30일간 보관됩니다."
-                : "전체 파일만 잘랐습니다. 개별 트랙은 유지되며 원본은 백업에 30일간 보관됩니다."
+                : "전체 파일만 잘랐습니다. 개별 트랙은 유지하며 남긴 구간만 전사합니다. 이전 문서와 원본은 백업에 30일간 보관됩니다."
             return true
         } catch {
             isBusy = false
@@ -438,6 +531,7 @@ final class RecordingLibrary: ObservableObject {
         waveformTask?.cancel()
         waveformTask = nil
         waveform = []
+        bookmarks = []
         isLoadingWaveform = false
         if let observer { player?.removeTimeObserver(observer) }
         observer = nil

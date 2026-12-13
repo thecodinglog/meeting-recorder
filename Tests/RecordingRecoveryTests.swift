@@ -193,3 +193,25 @@ struct RecordingRecoveryTests {
         #expect(!FileManager.default.fileExists(atPath: completed.path))
     }
 }
+
+extension RecordingRecoveryTests {
+    @Test func previousEditAndRecoveredOriginalStaySeparate() async throws {
+        let f = try RecoveryFixture()
+        defer { f.clean() }
+        try f.writeBoth()
+        let output = f.folder.appendingPathComponent("전체.m4a")
+        let before = Data("편집된 파일".utf8)
+        try before.write(to: output)
+        let info = RecordingInfo(title: "기존 편집", audioFile: "전체.m4a", createdAt: Date(), mainOffset: 1)
+        try JSONEncoder().encode(info).write(to: f.folder.appendingPathComponent(RecordingInfo.fileName))
+        let result = await RecordingRecovery.recover(in: [f.root])
+        #expect(result.errors.isEmpty)
+        #expect(result.folders.count == 1)
+        let restored = try #require(result.folders.first)
+        #expect(restored != f.folder)
+        #expect(try await RecordingStore.duration(restored.appendingPathComponent("전체.m4a")) >= 1.24)
+        #expect(try Data(contentsOf: output) == before)
+        #expect(!RecordingRecovery.isPending(in: f.folder))
+        #expect(await RecordingRecovery.recover(in: [f.root]).folders.isEmpty)
+    }
+}

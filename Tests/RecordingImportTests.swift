@@ -146,3 +146,42 @@ struct RecordingImportTests {
         library.pause()
     }
 }
+
+extension RecordingImportTests {
+    @Test(arguments: [false, true])
+    func selectingExternalOriginalPreservesEditedCopy(includingTracks: Bool) async throws {
+        let f = try ImportFixture()
+        defer { f.cleanup() }
+        let source = f.external.appendingPathComponent("원본.m4a")
+        try f.audio(source)
+        let first = try await f.prepare(source)
+        let store = RecordingStore(baseFolder: f.library)
+        let edited = try await store.trim(RecordingStore.recording(in: first), start: 0, end: 0.4, includingTracks: includingTracks)
+        _ = try MeetingDocuments.saveTranscript(.init(title: "전사", segments: []), in: first)
+        #expect(try !RecordingStore.recording(in: first).transcriptOutdated)
+        let second = try await f.prepare(source)
+        #expect(first != second)
+        #expect(try await f.prepare(source) == second)
+        #expect(try await f.prepare(first) == first)
+        #expect(abs(try await RecordingStore.duration(edited.audio) - 0.4) < 0.06)
+        #expect(abs(try await RecordingStore.duration(RecordingStore.recording(in: second).audio) - 1) < 0.06)
+        #expect(try await store.list().count == 2)
+    }
+}
+
+extension RecordingImportTests {
+    @Test func originalImportFollowsRenameUntilEdited() async throws {
+        let f = try ImportFixture()
+        defer { f.cleanup() }
+        let source = f.external.appendingPathComponent("원음.m4a")
+        try f.audio(source)
+        let destination = try await f.prepare(source)
+        let store = RecordingStore(baseFolder: f.library)
+        let renamed = try await store.rename(RecordingStore.recording(in: destination), to: "정리한 녹음")
+        #expect(try await f.prepare(source) == renamed.folder)
+        #expect(try await store.list().count == 1)
+        _ = try await store.trim(renamed, start: 0.2, end: 0.85, includingTracks: false)
+        #expect(try await f.prepare(source) == destination)
+        #expect(try await store.list().count == 2)
+    }
+}

@@ -5,14 +5,16 @@ enum Mixer {
     static func mix(_ tracks: [Track], to output: URL) async throws {
         guard let origin = tracks.map(\.startTime).min() else { return }
         let composition = AVMutableComposition()
+        var expectedLength = 0.0
 
         for track in tracks {
             let asset = AVURLAsset(url: track.url)
             guard let source = try await asset.loadTracks(withMediaType: .audio).first,
                   let target = composition.addMutableTrack(
                       withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-            else { continue }
+            else { throw CocoaError(.fileReadCorruptFile) }
             let duration = try await asset.load(.duration)
+            expectedLength = max(expectedLength, CMTimeSubtract(track.startTime, origin).seconds + duration.seconds)
             try target.insertTimeRange(
                 CMTimeRange(start: .zero, duration: duration),
                 of: source,
@@ -49,35 +51,54 @@ enum Mixer {
             guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
             writer.startSession(atSourceTime: .zero)
 
-            // 읽기·인코딩은 전용 큐에서 돌린다. Swift 동시성 스레드를 붙잡고 돌리면
-            // 여러 변환이 겹칠 때 스레드가 모자라 서로 멈춘다.
-            let queue = DispatchQueue(label: "MeetingRecorder.mixer", qos: .utility)
-            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                input.requestMediaDataWhenReady(on: queue) {
-                    while input.isReadyForMoreMediaData {
-                        let appended = autoreleasepool {
-                            guard let sample = mixed.copyNextSampleBuffer() else { return false }
-                            return input.append(sample)
-                        }
-                        guard appended else {
-                            input.markAsFinished()
-                            done.resume()
-                            return
-                        }
-                    }
-                }
-            }
-            guard reader.status == .completed else {
+            let transferred = await AudioTransfer(mixed, input).run()
+            guard transferred, reader.status == .completed else {
                 reader.cancelReading()
                 writer.cancelWriting()
                 throw reader.error ?? writer.error ?? CocoaError(.fileWriteUnknown)
             }
             await writer.finishWriting()
             guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+            guard abs(try await RecordingStore.duration(output) - expectedLength) <= 0.1 else {
+                throw RecordingError.invalid("합본의 길이가 원본과 다릅니다.")
+            }
         } catch {
             // 쓰다 만 합본을 완성된 녹음으로 보지 않도록 지운다.
             try? FileManager.default.removeItem(at: output)
             throw error
+        }
+    }
+
+    /// 읽기와 인코딩, 종료 상태 변경은 같은 직렬 큐에서만 수행한다.
+    private final class AudioTransfer: @unchecked Sendable {
+        let source: AVAssetReaderAudioMixOutput
+        let input: AVAssetWriterInput
+        private var finished = false
+
+        init(_ source: AVAssetReaderAudioMixOutput, _ input: AVAssetWriterInput) {
+            self.source = source
+            self.input = input
+        }
+
+        func run() async -> Bool {
+            let queue = DispatchQueue(label: "MeetingRecorder.mixer", qos: .utility)
+            return await withCheckedContinuation { done in
+                input.requestMediaDataWhenReady(on: queue) { [self] in
+                    guard !finished else { return }
+                    while input.isReadyForMoreMediaData {
+                        let appended: Bool? = autoreleasepool {
+                            guard let sample = source.copyNextSampleBuffer() else { return nil }
+                            return input.append(sample)
+                        }
+                        if appended != true {
+                            finished = true
+                            input.markAsFinished()
+                            done.resume(returning: appended == nil)
+                            return
+                        }
+                    }
+                }
+            }
         }
     }
 }

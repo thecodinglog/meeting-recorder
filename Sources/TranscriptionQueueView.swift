@@ -38,7 +38,15 @@ struct TranscriptionQueueView: View {
                     .help("완료·실패 항목을 목록에서 지웁니다. 원본과 전사 파일은 유지됩니다.")
             }
             .font(.callout.monospacedDigit())
-            if !Transcriber.isAvailable {
+            if let reason = queue.waitingReason {
+                HStack {
+                    Label(reason, systemImage: "pause.circle").font(.callout).foregroundStyle(.secondary)
+                    if queue.hold == .battery {
+                        Button("지금 시작") { queue.startOnBattery() }
+                            .help("맨 앞의 자동 전사 한 건을 배터리로 시작합니다.")
+                    }
+                }
+            } else if !Transcriber.isAvailable {
                 Text("파일을 추가하려면 whisper-cli와 전사 모델을 설치하세요. 도움말에서 구성 요소 상태를 확인할 수 있습니다.")
                     .font(.callout).foregroundStyle(.secondary)
             } else if !recorder.canAddTranscriptions {
@@ -87,8 +95,8 @@ struct TranscriptionQueueView: View {
                     Button("대기 취소") { queue.removeWaiting(item.id) }
                         .accessibilityLabel("\(item.source.lastPathComponent) 대기 취소")
                 }
-                if item.status == .transcribing, item.request.kind == .minutes {
-                    Button("작성 취소") { queue.cancelCurrentMinutes() }
+                if item.status == .transcribing {
+                    Button(item.request.kind == .minutes ? "작성 취소" : "전사 취소") { queue.cancelCurrent(item.id) }
                 }
                 if item.status == .failed {
                     Button("재시도") { recorder.retryTranscription(item.id) }
@@ -114,6 +122,15 @@ struct TranscriptionQueueView: View {
             }
             if item.status == .transcribing, !queue.progress.isEmpty {
                 Text(queue.progress).font(.caption).foregroundStyle(.secondary)
+            }
+            if let elapsed = item.elapsed {
+                HStack {
+                    Text(String(format: "처리 시간 %.1f초", elapsed))
+                    if item.peakBytes > 0 {
+                        Text(String(format: "외부 작업 최대 메모리 %.1f MiB", Double(item.peakBytes) / 1_048_576))
+                            .help("약 0.25초마다 측정한 개별 외부 프로세스의 최댓값입니다.")
+                    }
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             if let error = item.error {
                 Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)

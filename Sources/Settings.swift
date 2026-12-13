@@ -82,6 +82,19 @@ struct SettingsView: View {
                     .disabled(!recorder.preventSleepWhileRecording)
             }
 
+            RecordingAlertSettings(alerts: recorder.alerts)
+            Section("저전력 작업 모드") {
+                SettingsToggle("배터리 사용 중 자동 전사 대기", systemImage: "battery.75percent",
+                               detail: "전원을 연결하면 자동으로 시작합니다. 배터리에서도 작업 큐의 ‘지금 시작’으로 한 건씩 처리할 수 있습니다.",
+                               isOn: $recorder.waitForPower)
+                SettingsToggle("녹음 중 새 작업 대기", systemImage: "pause.circle",
+                               detail: "진행 중인 작업을 마친 뒤 새 전사와 회의록 작성은 녹음이 끝날 때까지 보류합니다.",
+                               isOn: $recorder.waitUntilRecorded)
+                Text("메모리가 부족하거나 녹음을 저장·복구하는 동안에는 새 작업이 자동으로 대기합니다. 작업별 처리 시간과 외부 프로세스의 최대 메모리는 작업 큐에서 확인할 수 있습니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ResourceReadout()
+            }
+
             Section("전화 자동 녹음") {
                 SettingsToggle("전화 통화 감지 시 바로 녹음", systemImage: "phone.fill",
                                detail: "앱 실행 중 통화를 감지하면 시작하고, 통화 종료 후 약 2~4초 안에 정지·저장합니다. 기본 켜짐.",
@@ -135,6 +148,60 @@ struct SettingsView: View {
         }
         loginOn = LoginItem.isOn
         loginText = LoginItem.statusText
+    }
+}
+
+private struct RecordingAlertSettings: View {
+    @ObservedObject var alerts: RecordingAlertMonitor
+
+    var body: some View {
+        Section("녹음 이상 알림") {
+            SettingsToggle("무음 알림", systemImage: "speaker.slash",
+                           detail: "마이크가 30초, 시스템 소리가 1분 이상 조용하면 알립니다. 앱에서 끈 마이크는 제외합니다.",
+                           isOn: $alerts.silenceEnabled)
+            SettingsToggle("저장 공간과 남은 시간", systemImage: "externaldrive",
+                           detail: "녹음 중에만 1분마다 여유 공간을 확인합니다. 예상 녹음 가능 시간이 30분 미만이면 알립니다.",
+                           isOn: $alerts.diskEnabled)
+            SettingsToggle("오디오 장치 변경 알림", systemImage: "headphones",
+                           detail: "녹음 중 기본 입력 또는 출력 장치가 바뀌면 알려 줍니다.",
+                           isOn: $alerts.deviceEnabled)
+            Text("같은 종류의 알림은 한 녹음에 한 번만 표시합니다. 녹음은 계속됩니다.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct ResourceReadout: View {
+    @State private var reading = false
+    @State private var summary: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("앱 CPU와 메모리").fontWeight(.medium)
+                Spacer()
+                Button(reading ? "측정 중…" : "지금 측정") {
+                    reading = true
+                }.disabled(reading)
+            }
+            if let summary {
+                Text(summary).font(.callout.monospacedDigit())
+            }
+            Text("버튼을 누르면 1초간 앱 본체를 측정합니다. CPU는 한 코어를 100%로 표시합니다.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .task(id: reading) {
+            guard reading else { return }
+            defer { reading = false }
+            let start = ResourceSample.read()
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let start, let end = ResourceSample.read() else {
+                summary = "사용량을 확인하지 못했습니다."
+                return
+            }
+            summary = String(format: "CPU %.1f%%   ·   메모리 %.1f MiB",
+                             end.percentage(since: start), Double(end.memory) / 1_048_576)
+        }
     }
 }
 

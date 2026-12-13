@@ -40,6 +40,10 @@ final class TranscriptionDiagnostics {
             diagnostic.removeWork()
             return result
         } catch {
+            if Task.isCancelled || error is CancellationError {
+                diagnostic.removeWork()
+                throw CancellationError()
+            }
             throw diagnostic.preserve(error)
         }
     }
@@ -51,7 +55,7 @@ final class TranscriptionDiagnostics {
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         for file in try FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)
             where ["json", "log"].contains(file.pathExtension) {
-            try Data(contentsOf: file).write(to: destination.appendingPathComponent(file.lastPathComponent), options: .atomic)
+            try archive(file, in: destination)
         }
         if !warnings.contains(message) { warnings.append(message) }
         try warnings.joined(separator: "\n").write(to: destination.appendingPathComponent("warning.txt"), atomically: true, encoding: .utf8)
@@ -66,7 +70,7 @@ final class TranscriptionDiagnostics {
                                                   attributes: [.posixPermissions: 0o700])
             for file in try FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)
                 where ["json", "log"].contains(file.pathExtension) {
-                try Data(contentsOf: file).write(to: destination.appendingPathComponent(file.lastPathComponent), options: .atomic)
+                try archive(file, in: destination)
             }
             try report.write(to: destination.appendingPathComponent("failure.txt"), atomically: true, encoding: .utf8)
             removeWork()
@@ -76,6 +80,16 @@ final class TranscriptionDiagnostics {
             try? report.write(to: work.appendingPathComponent("failure.txt"), atomically: true, encoding: .utf8)
             return Failure(stage: stage, detail: detail, diagnostics: work,
                            preservationError: error.localizedDescription)
+        }
+    }
+
+    private func archive(_ file: URL, in directory: URL) throws {
+        let target = directory.appendingPathComponent(file.lastPathComponent)
+        let staged = directory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try FileManager.default.copyItem(at: file, to: staged)
+        guard Darwin.rename(staged.path, target.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 

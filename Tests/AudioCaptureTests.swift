@@ -175,3 +175,112 @@ struct AudioCaptureTests {
         #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("마이크.m4a").path))
     }
 }
+
+struct AudioBackpressureTests {
+    @Test func delayedEncoderRestoresAudioFromJournal() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var count = 0
+        let sink = AudioSink(folder: folder, canAppend: { input in
+            count += 1
+            return count != 4 && input.isReadyForMoreMediaData
+        })
+        for i in 0..<10 {
+            let sample = try tone(time: 100 + Double(i) / 10)
+            sink.queue.sync { sink.append(sample, microphone: true) }
+        }
+        let result = await sink.finish()
+        #expect(result.errors.isEmpty)
+        #expect(count <= 4)
+        let track = try #require(result.tracks.first)
+        #expect(abs(try await RecordingStore.duration(track.url) - 1) < 0.05)
+        let file = try AVAudioFile(forReading: track.url)
+        for time in [0.05, 0.35, 0.95] {
+            file.framePosition = AVAudioFramePosition(time * file.processingFormat.sampleRate)
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 512))
+            try file.read(into: buffer)
+            let values = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+            #expect(values.contains { abs($0) > 0.1 })
+        }
+        #expect(RecordingRecovery.isPending(in: folder))
+        try FileManager.default.copyItem(at: track.url, to: folder.appendingPathComponent("전체.m4a"))
+        try sink.completeRecovery(tracks: result.tracks)
+        #expect(!RecordingRecovery.isPending(in: folder))
+    }
+
+    @Test func damagedFallbackIsNeverCommitted() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let sink = AudioSink(folder: folder, canAppend: { _ in false })
+        for i in 0..<2 {
+            let sample = try tone(time: 100 + Double(i) / 10)
+            sink.queue.sync { sink.append(sample, microphone: true) }
+        }
+        let source = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent("마이크.pcm")
+        let handle = try FileHandle(forWritingTo: source)
+        try handle.truncate(atOffset: 20 + 4800 * 2)
+        try handle.close()
+        let result = await sink.finish()
+        #expect(!result.errors.isEmpty)
+        #expect(result.tracks.isEmpty)
+        #expect(throws: RecordingError.self) { try sink.completeRecovery(tracks: result.tracks) }
+        #expect(RecordingRecovery.isPending(in: folder))
+    }
+
+    /// MR_AUDIO_PROBE=burst 또는 realtime. 모델 실행은 MR_AUDIO_PROBE=whisper로 따로 선택한다.
+    @Test func syntheticResourceProbe() async throws {
+        guard let mode = ProcessInfo.processInfo.environment["MR_AUDIO_PROBE"] else { return }
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+        func usage(_ who: Int32 = RUSAGE_SELF) -> (cpu: Double, rss: Double) {
+            var u = rusage()
+            getrusage(who, &u)
+            let cpu = Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) +
+                Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1_000_000
+            return (cpu, Double(u.ru_maxrss) / 1_048_576)
+        }
+        let sink = AudioSink(folder: folder)
+        let mic = try tone(seconds: 0.01)
+        let system = try tone(channels: 2, seconds: 0.01)
+        let count = mode == "whisper" ? 600 : 3000
+        let start = usage()
+        let clock = ContinuousClock.now
+        for i in 0..<count {
+            for isMic in (mode == "realtime" ? [true, false] : [true]) {
+                var sample: CMSampleBuffer?
+                var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000),
+                    presentationTimeStamp: CMTime(value: 10000 + Int64(i), timescale: 100), decodeTimeStamp: .invalid)
+                let status = CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault,
+                    sampleBuffer: isMic ? mic : system, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &sample)
+                guard status == noErr, let sample else { throw RecordingError.invalid("합성 입력 생성 실패") }
+                sink.queue.sync { sink.append(sample, microphone: isMic) }
+            }
+            if mode == "realtime" { try await Task.sleep(until: clock.advanced(by: .milliseconds(10 * (i + 1))), clock: .continuous) }
+        }
+        let captured = usage()
+        let result = await sink.finish()
+        #expect(result.errors.isEmpty)
+        #expect(result.tracks.count == (mode == "realtime" ? 2 : 1))
+        let mix = folder.appendingPathComponent("전체.m4a")
+        if result.tracks.count == 1 { try fm.copyItem(at: result.tracks[0].url, to: mix) }
+        else { try await Mixer.mix(result.tracks, to: mix) }
+        let length = try await RecordingStore.duration(mix)
+        #expect(abs(length - Double(count) / 100) < 0.1)
+        try sink.completeRecovery(tracks: result.tracks)
+        let end = usage()
+        print("AUDIO_PROBE mode=\(mode) duration=\(length) captureCPUSeconds=\(captured.cpu-start.cpu) saveCPUSeconds=\(end.cpu-captured.cpu) peakRSSMiB=\(end.rss)")
+        if mode == "whisper" {
+            let childStart = usage(RUSAGE_CHILDREN)
+            let began = ProcessInfo.processInfo.systemUptime
+            let output = try await Transcriber.transcribe(folder: folder)
+            let childEnd = usage(RUSAGE_CHILDREN)
+            let elapsed = ProcessInfo.processInfo.systemUptime - began
+            print("TRANSCRIPTION_PROBE seconds=\(elapsed) childCPUSeconds=\(childEnd.cpu - childStart.cpu) childPeakRSSMiB=\(childEnd.rss)")
+            #expect(fm.fileExists(atPath: output.path))
+        }
+    }
+}

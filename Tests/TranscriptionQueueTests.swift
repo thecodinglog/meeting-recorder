@@ -71,6 +71,29 @@ struct TranscriptionQueueTests {
         try await waitUntil { drains == 2 }
     }
 
+    @Test func waitsForRecordingSaveBeforeStartingNextJob() async throws {
+        let runner = ControlledTranscriber()
+        let queue = TranscriptionQueue(process: runner.process)
+        var drains = 0
+        queue.onDrain = { drains += 1 }
+        queue.enqueue([request("a"), request("b")])
+        try await waitUntil { runner.requests.count == 1 }
+        queue.setSavingRecording(true)
+        try runner.finish(.success(output("a")))
+        try await waitUntil { !queue.isProcessing }
+        queue.enqueue([request("c")])
+        #expect(!queue.isProcessing)
+        #expect(queue.waitingCount == 2)
+        #expect(drains == 0)
+        queue.setSavingRecording(false)
+        try await waitUntil { runner.requests.count == 2 }
+        try runner.finish(.success(output("b")))
+        try await waitUntil { runner.requests.count == 3 }
+        try runner.finish(.success(output("c")))
+        try await waitUntil { drains == 1 }
+        #expect(runner.maximumConcurrent == 1)
+    }
+
     @Test func failureKeepsDiagnosticsContinuesAndRetriesAtEndWithOriginalSettings() async throws {
         let runner = ControlledTranscriber()
         let queue = TranscriptionQueue(process: runner.process)
@@ -228,5 +251,27 @@ struct TranscriptionQueueTests {
         #expect(queue.failedCount == 1)
         #expect(queue.items.first?.error?.contains("녹음 폴더") == true)
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(Transcriber.transcriptName).path))
+    }
+}
+
+extension TranscriptionQueueTests {
+    @Test func cancelRunningTranscriptionSkipsDependentAndContinues() async throws {
+        let first = request("취소")
+        let next = request("계속")
+        let minutes = TranscriptionQueue.Request(source: first.source, minutes:
+            .init(title: "선행 취소", provider: .codex, model: "", extraRequest: ""))
+        let queue = TranscriptionQueue { request in
+            if request.source == first.source {
+                try await Task.sleep(for: .seconds(10))
+            }
+            return request.source
+        }
+        queue.enqueue([first, minutes, next])
+        try await waitUntil { queue.current?.source == first.source }
+        queue.cancelCurrent(queue.items[0].id)
+        try await waitUntil { !queue.isProcessing }
+        #expect(queue.items[0].error?.contains("취소") == true)
+        #expect(queue.items[1].status == .failed)
+        #expect(queue.items[2].status == .completed)
     }
 }

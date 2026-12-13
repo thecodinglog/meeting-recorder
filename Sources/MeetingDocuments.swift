@@ -21,13 +21,20 @@ struct TranscriptDocument: Codable {
     var track: TranscriptionTrack? = nil
 
     /// 짧은 추임새보다 길게 말한 구간을 들려주되 최대 8초까지만 재생한다.
-    func sample(for speaker: String) -> Transcriber.Segment? {
-        segments.filter { $0.speaker == speaker && $0.end > $0.start }
-            .sorted {
-                let a = min(8, $0.end - $0.start), b = min(8, $1.end - $1.start)
-                return a == b ? $0.start < $1.start : a > b
-            }.first
+    var samples: [String: Transcriber.Segment] {
+        var result: [String: Transcriber.Segment] = [:]
+        for segment in segments where segment.end > segment.start {
+            if let current = result[segment.speaker] {
+                let best = min(8, current.end - current.start)
+                let length = min(8, segment.end - segment.start)
+                if best > length || (best == length && current.start <= segment.start) { continue }
+            }
+            result[segment.speaker] = segment
+        }
+        return result
     }
+
+    func sample(for speaker: String) -> Transcriber.Segment? { samples[speaker] }
 
     var speakerIDs: [String] {
         var seen = Set<String>()
@@ -76,21 +83,30 @@ enum MeetingDocuments {
     static let speakersName = ".speakers.json"
     static let minutesName = "회의록.md"
     static let metadataName = ".minutes.json"
-    static let derivedNames = [transcriptName, legacyTranscriptName, dataName, speakersName, minutesName, metadataName]
+    static let derivedNames = [transcriptName, legacyTranscriptName, dataName, speakersName, minutesName, metadataName,
+                               ".meeting-task-state.json"]
 
     static func saveTranscript(_ document: TranscriptDocument, in folder: URL, offset: Double = 0) throws -> URL {
+        try DocumentTransaction.repair(in: folder)
         // 편집한 전체 파일의 전사는 화자 샘플 재생에 쓰는 원본 시간축으로 저장한다.
         var document = document
-        document.segments = document.segments.map { segment in
-            var segment = segment
-            segment.start += offset
-            segment.end += offset
-            return segment
+        if offset != 0 {
+            for i in document.segments.indices {
+                document.segments[i].start += offset
+                document.segments[i].end += offset
+            }
         }
-        try JSONEncoder().encode(document).write(to: folder.appendingPathComponent(dataName), options: .atomic)
-        let output = folder.appendingPathComponent(transcriptName)
-        try document.text().write(to: output, atomically: true, encoding: .utf8)
-        return output
+        var files = [(dataName, try JSONEncoder().encode(document)), (transcriptName, Data(document.text().utf8))]
+        let infoURL = folder.appendingPathComponent(RecordingInfo.fileName)
+        if FileManager.default.fileExists(atPath: infoURL.path) {
+            var info = try JSONDecoder().decode(RecordingInfo.self, from: RecordingInfo.readMetadata(infoURL))
+            if info.transcriptOutdated {
+                info.transcriptOutdated = false
+                files.append((RecordingInfo.fileName, try JSONEncoder().encode(info)))
+            }
+        }
+        try DocumentTransaction.save(files, in: folder)
+        return folder.appendingPathComponent(transcriptName)
     }
 
     struct SpeakerAssignments: Codable { let fingerprint: String; let profiles: [SpeakerProfile] }
@@ -107,12 +123,21 @@ enum MeetingDocuments {
     }
 
     static func load(in folder: URL, title: String) throws -> TranscriptDocument {
-        if let data = try? Data(contentsOf: folder.appendingPathComponent(dataName)) {
+        try DocumentTransaction.repair(in: folder)
+        let json = folder.appendingPathComponent(dataName)
+        if FileManager.default.fileExists(atPath: json.path) {
+            guard (try json.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 16 * 1_024 * 1_024 else {
+                throw RecordingError.invalid("전사 데이터가 너무 큽니다. 녹음을 나누어 전사하세요.")
+            }
+            let data = try Data(contentsOf: json)
             var document = try JSONDecoder().decode(TranscriptDocument.self, from: data)
             document.title = title
             return document
         }
         guard let url = transcriptURL(in: folder) else { throw RecordingError.invalid("먼저 녹음을 전사해 주세요.") }
+        guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 4 * 1_024 * 1_024 else {
+            throw RecordingError.invalid("전사 문서가 너무 큽니다. 녹음을 나누어 전사하세요.")
+        }
         return try TranscriptDocument.parse(String(contentsOf: url, encoding: .utf8), title: title)
     }
 
@@ -123,11 +148,12 @@ enum MeetingDocuments {
     }
 
     static func profiles(for document: TranscriptDocument, in folder: URL) -> [SpeakerProfile] {
-        let saved = (try? Data(contentsOf: folder.appendingPathComponent(speakersName)))
+        let saved = (try? RecordingInfo.readMetadata(folder.appendingPathComponent(speakersName)))
             .flatMap { try? JSONDecoder().decode(SpeakerAssignments.self, from: $0) }
         // 화자 번호는 재전사 때 달라질 수 있으므로 이전 이름을 임의로 붙이지 않는다.
-        let previous = saved?.fingerprint == fingerprint(document) ? saved?.profiles ?? [] : []
-        return document.speakerIDs.map { id in previous.first { $0.id == id } ?? SpeakerProfile(id: id) }
+        let previous = saved != nil && saved?.fingerprint == fingerprint(document) ? saved?.profiles ?? [] : []
+        let byID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return document.speakerIDs.map { byID[$0] ?? SpeakerProfile(id: $0) }
     }
 
     static func saveProfiles(_ profiles: [SpeakerProfile], document: TranscriptDocument, in folder: URL) throws {
@@ -136,7 +162,7 @@ enum MeetingDocuments {
     }
 
     static func minutesAreCurrent(document: TranscriptDocument, profiles: [SpeakerProfile], in folder: URL) -> Bool {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent(metadataName)),
+        guard let data = try? RecordingInfo.readMetadata(folder.appendingPathComponent(metadataName)),
               let metadata = try? JSONDecoder().decode(MinutesMetadata.self, from: data) else { return false }
         return metadata.fingerprint == fingerprint(document, profiles: profiles)
     }

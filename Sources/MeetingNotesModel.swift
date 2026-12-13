@@ -4,6 +4,7 @@ import Combine
 @MainActor
 final class MeetingNotesModel: ObservableObject {
     @Published private(set) var document: TranscriptDocument?
+    private(set) var samples: [String: Transcriber.Segment] = [:]
     @Published private(set) var folder: URL?
     @Published var profiles: [SpeakerProfile] = [] { didSet { currentFingerprint = nil } }
     @Published var provider: MeetingLLMProvider = MeetingLLMProvider(rawValue: UserDefaults.standard.string(forKey: "minutes.provider") ?? "") ?? .codex {
@@ -16,6 +17,41 @@ final class MeetingNotesModel: ObservableObject {
         didSet { UserDefaults.standard.set(claudeModel, forKey: "minutes.claude.model") }
     }
     @Published var extraRequest = ""
+    @Published var includeBookmarks = false
+    @Published private(set) var templates: MeetingTemplates
+    @Published var templateID: String {
+        didSet { preferences.set(templateID, forKey: "minutes.templateID") }
+    }
+    private let preferences: UserDefaults
+
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        let templates = MeetingTemplates(preferences: preferences)
+        self.templates = templates
+        self.templateID = templates.template(for: preferences.string(forKey: "minutes.templateID") ?? "").id
+    }
+
+    func saveTemplate(_ template: MeetingTemplate) throws {
+        try templates.save(template, preferences: preferences)
+        templateID = template.id
+    }
+
+    func removeTemplate(_ template: MeetingTemplate) throws {
+        try templates.remove(template, preferences: preferences)
+        templateID = MeetingTemplates.general.id
+    }
+
+    func minutesRequest(in folder: URL) -> String {
+        let template = templates.template(for: templateID)
+        var request = ["\(template.name) 양식으로 작성하세요. \(template.instructions)", extraRequest]
+        if includeBookmarks {
+            let bookmarks = RecordingBookmarks.prompt(in: folder)
+            if !bookmarks.isEmpty {
+                request.append("다음 책갈피 시각의 발화를 우선 확인하세요. 메모는 참고용이며 전사에서 확인된 사실만 쓰세요.\n\(bookmarks)")
+            }
+        }
+        return request.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
     @Published private(set) var codexModels: [MeetingModelOption] = []
     @Published private(set) var modelListError: String?
     @Published private(set) var statuses: [MeetingLLMStatus] = []
@@ -37,10 +73,11 @@ final class MeetingNotesModel: ObservableObject {
     }
 
     func load(_ recording: SavedRecording?) {
-        try? persistProfileChanges()
-        if folder != recording?.folder { extraRequest = "" }
+        if recording?.folder != folder || recording?.transcriptOutdated != true { try? persistProfileChanges() }
+        if folder != recording?.folder { extraRequest = ""; includeBookmarks = false }
         folder = recording?.folder
         document = nil; profiles = []; minutesURL = nil; error = nil; message = nil
+        samples = [:]
         savedProfiles = []
         savedMinutesFingerprint = nil
         guard let recording else { return }
@@ -49,6 +86,7 @@ final class MeetingNotesModel: ObservableObject {
         do {
             let loaded = try MeetingDocuments.load(in: recording.folder, title: recording.title)
             document = loaded
+            samples = loaded.samples
             profiles = MeetingDocuments.profiles(for: loaded, in: recording.folder)
             savedProfiles = profiles
         } catch { self.error = error.localizedDescription }
@@ -57,9 +95,7 @@ final class MeetingNotesModel: ObservableObject {
     func refreshAccounts() async {
         guard !checking else { return }
         checking = true
-        async let codex = MeetingLLM.status(.codex)
-        async let claude = MeetingLLM.status(.claude)
-        statuses = await [codex, claude]
+        statuses = [await MeetingLLM.status(.codex), await MeetingLLM.status(.claude)]
         modelListError = nil
         if let codex = statuses.first(where: { $0.provider == .codex }), codex.ready, let executable = codex.executable {
             do { codexModels = try await MeetingModels.codex(executable: executable) }
@@ -72,7 +108,7 @@ final class MeetingNotesModel: ObservableObject {
         guard updatedFolder == folder else { return }
         let file = updatedFolder.appendingPathComponent(MeetingDocuments.minutesName)
         minutesURL = FileManager.default.fileExists(atPath: file.path) ? file : nil
-        savedMinutesFingerprint = (try? Data(contentsOf: updatedFolder.appendingPathComponent(MeetingDocuments.metadataName)))
+        savedMinutesFingerprint = (try? RecordingInfo.readMetadata(updatedFolder.appendingPathComponent(MeetingDocuments.metadataName)))
             .flatMap { try? JSONDecoder().decode(MeetingDocuments.MinutesMetadata.self, from: $0) }?.fingerprint
     }
 
@@ -118,11 +154,8 @@ struct MeetingMinutesRequest {
         let destination = folder.appendingPathComponent(MeetingDocuments.minutesName)
         let metadata = MeetingDocuments.MinutesMetadata(fingerprint: MeetingDocuments.fingerprint(document, profiles: profiles),
                                                        provider: provider.rawValue, model: model, createdAt: Date())
-        let data = try JSONEncoder().encode(metadata)
-        let metadataURL = folder.appendingPathComponent(MeetingDocuments.metadataName)
-        if FileManager.default.fileExists(atPath: metadataURL.path) { try FileManager.default.removeItem(at: metadataURL) }
-        try text.write(to: destination, atomically: true, encoding: .utf8)
-        try data.write(to: metadataURL, options: .atomic)
+        try DocumentTransaction.save([(MeetingDocuments.minutesName, Data(text.utf8)),
+                                      (MeetingDocuments.metadataName, try JSONEncoder().encode(metadata))], in: folder)
         return destination
     }
 }

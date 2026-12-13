@@ -15,18 +15,28 @@ import wave
 
 def label_turns(segments, turns):
     """전사 구간에 가장 많이 겹친 화자를 연결한다. 교대가 불명확하면 0."""
-    raw = []
-    for segment in segments:
+    raw = [None] * len(segments)
+    turns = sorted(turns, key=lambda turn: turn['start'])
+    indices = sorted(range(len(segments)), key=lambda k: segments[k]['start'])
+    first = 0
+    for i in indices:
+        segment = segments[i]
         coverage = {}
-        for turn in turns:
+        while first < len(turns) and turns[first]['end'] <= segment['start']:
+            first += 1
+        for j in range(first, len(turns)):
+            turn = turns[j]
+            if turn['start'] >= segment['end']:
+                break
             duration = max(0, min(segment['end'], turn['end']) - max(segment['start'], turn['start']))
             if duration:
                 speaker = turn['speaker']
                 coverage[speaker] = coverage.get(speaker, 0) + duration
         best = max(coverage, key=coverage.get) if coverage else None
-        raw.append(best if best is not None and coverage[best] >= 0.6 * sum(coverage.values()) else None)
+        if best is not None and coverage[best] >= 0.6 * sum(coverage.values()):
+            raw[i] = best
     order = {}
-    for i in sorted(range(len(segments)), key=lambda k: segments[k]['start']):
+    for i in indices:
         if raw[i] is not None and raw[i] not in order:
             order[raw[i]] = len(order) + 1
     labels = [order.get(speaker, 0) for speaker in raw]
@@ -64,11 +74,19 @@ def main():
         import torch
         from pyannote.audio import Pipeline
 
-        torch.set_num_threads(4)
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
         with wave.open(args.wav, 'rb') as stream:
             if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (16000, 1, 2):
                 raise ValueError('16kHz 모노 PCM16 WAV가 필요합니다.')
-            samples = np.frombuffer(stream.readframes(stream.getnframes()), dtype='<i2').astype(np.float32) / 32768
+            # 파이프라인에 필요한 단일 배열에 작은 블록으로 채운다.
+            samples = np.empty(stream.getnframes(), dtype=np.float32)
+            for start in range(0, len(samples), 160_000):
+                block = samples[start:start + 160_000]
+                data = stream.readframes(len(block))
+                if len(data) != 2 * len(block):
+                    raise ValueError('오디오 파일이 중간에 끊어졌습니다.')
+                np.multiply(np.frombuffer(data, dtype='<i2'), 1 / 32768, out=block)
         pipeline = Pipeline.from_pretrained(str(model_folder))
         device = torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
         pipeline.to(device)

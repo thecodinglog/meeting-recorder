@@ -40,11 +40,12 @@ enum MeetingModels {
         process.executableURL = executable
         process.arguments = ["app-server", "-c", "model_provider=\"openai\"", "-c", "features.plugins=false",
                              "-c", "features.apps=false", "-c", "features.hooks=false", "-c", "notify=[]"]
-        process.environment = MeetingLLM.environment(executable: executable)
+        process.environment = ProcessBudget.environment(MeetingLLM.environment(executable: executable))
         process.currentDirectoryURL = folder
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        process.qualityOfService = .background
         try process.run()
         defer {
             try? input.fileHandleForWriting.close()
@@ -61,8 +62,15 @@ enum MeetingModels {
         try send(["id": 0, "method": "initialize", "params": ["clientInfo": ["name": "meeting_recorder", "title": "Meeting Recorder", "version": "1.0"]]])
         var handled = 0, expectedID = 0
         var models: [MeetingModelOption] = []
+        var budget = ProcessBudget()
+        var lastSize: UInt64 = 0
         let deadline = Date().addingTimeInterval(20)
         while Date() < deadline, process.isRunning {
+            try budget.check(process)
+            let size = try output.offset()
+            guard size != lastSize else { Thread.sleep(forTimeInterval: 0.1); continue }
+            guard size < 4 * 1024 * 1024 else { throw RecordingError.invalid("모델 목록이 너무 큽니다.") }
+            lastSize = size
             let bytes = try Data(contentsOf: outputURL)
             guard bytes.count < 4 * 1024 * 1024 else { throw RecordingError.invalid("모델 목록이 너무 큽니다.") }
             let lines = bytes.split(separator: 10, omittingEmptySubsequences: false).dropLast()

@@ -26,10 +26,11 @@ enum RecordingWaveform {
         guard reader.startReading() else { throw reader.error ?? RecordingError.invalid("파형을 읽지 못했습니다.") }
         defer { reader.cancelReading() }
         var peaks = [Float](repeating: 0, count: bins)
-        while let sample = output.copyNextSampleBuffer() {
+        while try autoreleasepool(invoking: {
             try Task.checkCancellation()
+            guard let sample = output.copyNextSampleBuffer() else { return false }
             guard let asbd = sample.formatDescription?.audioStreamBasicDescription,
-                  asbd.mSampleRate > 0, asbd.mBitsPerChannel == 32 else { continue }
+                  asbd.mSampleRate > 0, asbd.mBitsPerChannel == 32 else { return true }
             let seconds = max(0, sample.presentationTimeStamp.seconds)
             let framesPerBin = max(1, duration * asbd.mSampleRate / Double(bins))
             let baseFrame = seconds.isFinite ? seconds * asbd.mSampleRate : 0
@@ -50,7 +51,8 @@ enum RecordingWaveform {
                     }
                 }
             }
-        }
+            return true
+        }) {}
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? RecordingError.invalid("파형을 끝까지 읽지 못했습니다.") }
         return peaks

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct RecordingEditor: View {
@@ -5,6 +6,7 @@ struct RecordingEditor: View {
     @Binding var editing: Bool
     let editingUnavailable: Bool
     let apply: () -> Void
+    @State private var exportedClip: URL?
 
     var body: some View {
         VStack(spacing: 14) {
@@ -28,10 +30,10 @@ struct RecordingEditor: View {
                 TextField("녹음 이름", text: $library.name)
                     .font(.title3.weight(.semibold)).textFieldStyle(.plain)
                     .onSubmit { Task { await library.rename() } }
-                    .accessibilityLabel("녹음 파일 이름")
+                    .accessibilityLabel("녹음 파일과 폴더 이름")
                 Button { Task { await library.rename() } } label: { Image(systemName: "checkmark.circle") }
-                    .buttonStyle(.plain).foregroundStyle(Theme.blue).help("파일 이름 변경")
-                    .disabled(library.name == library.selected?.title)
+                    .buttonStyle(.plain).foregroundStyle(Theme.blue).help("녹음 파일과 폴더 이름 함께 변경")
+                    .disabled(!library.canApplyName)
             }
             .disabled(editingUnavailable || editing || library.isBusy)
             if let selected = library.selected {
@@ -74,9 +76,23 @@ struct RecordingEditor: View {
                     HStack {
                         Button("편집 취소") { leaveEditing() }
                         Spacer()
-                        Text("노란 영역만 남깁니다").font(.caption).foregroundStyle(.secondary)
+                        Button("구간 저장…", systemImage: "square.and.arrow.down") { saveClip() }
+                            .disabled(!library.canTrim)
+                            .help("원본을 유지하고 선택한 구간을 M4A로 저장합니다.")
                         Button("자르기 적용…") { library.pause(); apply() }
                             .buttonStyle(.borderedProminent).tint(Theme.blue).disabled(!library.canTrim)
+                    }
+                    if let exportedClip {
+                        HStack {
+                            Button { NSWorkspace.shared.activateFileViewerSelecting([exportedClip]) } label: {
+                                Label(exportedClip.lastPathComponent, systemImage: "folder").lineLimit(1)
+                            }.buttonStyle(.link)
+                            Spacer()
+                            ShareLink(item: exportedClip) { Label("공유", systemImage: "square.and.arrow.up") }
+                        }
+                    } else {
+                        Text("구간 저장은 별도 파일을 만듭니다. 자르기를 적용하면 녹음에 노란 구간만 남습니다.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .disabled(editingUnavailable || library.isBusy)
@@ -86,9 +102,30 @@ struct RecordingEditor: View {
             }
         }
         .padding(20).card()
+        .onChange(of: library.selected?.id) { _, _ in exportedClip = nil }
+    }
+
+    private func saveClip() {
+        guard let selected = library.selected, library.canTrim, !library.isBusy else { return }
+        library.pause()
+        let panel = NSOpenPanel()
+        panel.title = "선택한 구간을 저장할 폴더"
+        panel.prompt = "구간 저장"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folder = panel.url, library.selected == selected else { return }
+        let destination = TranscriptClip.destination(in: folder, title: selected.title,
+                                                     start: library.trimStart, end: library.trimEnd)
+        Task {
+            guard library.selected == selected else { return }
+            if await library.exportClip(to: destination) { exportedClip = destination }
+        }
     }
 
     private func enterEditing() {
+        exportedClip = nil
         library.pause()
         library.trimStart = 0
         library.trimEnd = library.duration
@@ -191,6 +228,24 @@ struct RecordingTimeline: View {
                             .offset(x: min(max(cursor - 3, 0), width - 6), y: -2)
                     }.allowsHitTesting(false)
                 }
+                if !handles, library.duration > 0 {
+                    ForEach(visibleBookmarks(width: usable)) { bookmark in
+                        Button {
+                            library.pause()
+                            library.seek(to: bookmark.time)
+                            library.togglePlayback()
+                        } label: {
+                            Image(systemName: "bookmark.fill")
+                                .foregroundStyle(.orange)
+                                .frame(width: 16, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(RecordingLibrary.time(bookmark.time)) \(bookmark.note)")
+                        .accessibilityLabel("책갈피 재생 \(RecordingLibrary.time(bookmark.time)) \(bookmark.note)")
+                        .position(x: 14 + CGFloat(bookmark.time / duration) * usable, y: 10)
+                    }
+                }
                 if handles {
                     handle(start: true, width: width).position(x: startX - 7, y: height / 2)
                     handle(start: false, width: width).position(x: endX + 7, y: height / 2)
@@ -199,6 +254,15 @@ struct RecordingTimeline: View {
             .coordinateSpace(name: "recordingTrim")
         }
         .frame(height: height)
+    }
+
+    /// 같은 위치에 겹치는 표시는 하나만 그린다. 전체 항목은 책갈피 목록에 남는다.
+    private func visibleBookmarks(width: CGFloat) -> [RecordingBookmark] {
+        var occupied = Set<Int>()
+        return library.bookmarks.filter { mark in
+            guard mark.time >= 0, mark.time < library.duration else { return false }
+            return occupied.insert(Int(mark.time / library.duration * Double(width) / 16)).inserted
+        }
     }
 
     private func handle(start: Bool, width: CGFloat) -> some View {

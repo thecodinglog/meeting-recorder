@@ -365,11 +365,15 @@ struct PanelView: View {
                         canToggleMicrophone: recorder.recordingMicrophone)
                 }
                 .reveal(revealed, index: 3)
+                RecordingAlertBanner(recorder: recorder)
+                LiveBookmarkView(bookmarks: recorder.bookmarks)
             }
 
             RecordingPlayerCard(library: recorder.library, recorder: recorder, compact: true)
 
-            if recorder.isTranscribing {
+            if let reason = recorder.transcriptionQueue.waitingReason {
+                NoteCard(tint: Theme.blue, systemImage: "pause.circle", text: reason)
+            } else if recorder.isTranscribing {
                 NoteCard(tint: Theme.blue, progress: true,
                          text: recorder.transcribingCount > 1
                              ? "\(recorder.transcriptionQueue.current?.request.kind.title ?? "작업") 중… \(recorder.transcribingCount - 1)개 대기"
@@ -484,6 +488,7 @@ struct PanelView: View {
         if recorder.isStarting { return "녹음을 준비하고 있어요" }
         if recorder.isRecording { return "회의를 담고 있어요" }
         if recorder.isSaving { return "녹음을 저장하고 있어요" }
+        if let reason = recorder.transcriptionQueue.waitingReason { return reason }
         if recorder.isTranscribing { return "\(recorder.transcriptionQueue.current?.request.kind.title ?? "작업") 중" }
         if let app = watcher.activeApp { return "\(app) 회의 중이에요" }
         if detect, !MeetingWatcher.enabledAppNames.isEmpty { return "회의가 시작되면 알려 드릴게요" }

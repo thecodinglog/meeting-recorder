@@ -197,6 +197,8 @@ final class MeetingWatcher: ObservableObject {
 
     /// 녹음이 멈추면 정지 제안 창을 닫는다.
     func recordingStopped() {
+        // 수동 정지 후에도 같은 통화에서 자동 시작은 한 번만 한다.
+        phoneOwnsRecording = false
         if promptKind == .end { closePrompt() }
     }
 
@@ -209,10 +211,11 @@ final class MeetingWatcher: ObservableObject {
 
         // 시작은 2번 연속(약 4초), 끝은 5번 연속(약 10초) 확인해 잠깐의 끊김을 무시한다.
         let detected = currentMeetingApp()
-        if phoneOwnsRecording, detected != "전화" {
+        if activeApp == "전화", phoneAutoStarted, detected != "전화" {
             phoneEndMisses += 1
             // 장치 전환의 짧은 입력 끊김은 한 번 넘기고, 약 2~4초 내 자동 저장한다.
             if phoneEndMisses >= 2 {
+                let stopOwnedRecording = phoneOwnsRecording
                 phoneOwnsRecording = false
                 phoneAutoStarted = false
                 phoneEndMisses = 0
@@ -220,7 +223,7 @@ final class MeetingWatcher: ObservableObject {
                 hits = 0
                 misses = 0
                 closePrompt()
-                if recorder?.isRecording == true || recorder?.isStarting == true { recorder?.stop() }
+                if stopOwnedRecording, recorder?.isRecording == true || recorder?.isStarting == true { recorder?.stop() }
             }
             return
         }

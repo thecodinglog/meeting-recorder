@@ -1,9 +1,11 @@
+import io
 import unittest
+import wave
 from unittest.mock import patch
 
 import numpy as np
 
-from diarize import cluster_embeddings, diarize, speech_audio, SAMPLE_RATE
+from diarize import cluster_embeddings, diarize, speech_audio, SAMPLE_RATE, WavClips
 
 
 class DiarizationTests(unittest.TestCase):
@@ -65,6 +67,26 @@ class DiarizationTests(unittest.TestCase):
         self.assertEqual(result['labels'], [2, 1, 0])
         self.assertEqual(result['speakers'], 2)
         self.assertTrue(result['warnings'])
+
+    def test_wav_reader_bounds_each_clip_and_supports_seeking(self):
+        data = io.BytesIO()
+        with wave.open(data, 'wb') as out:
+            out.setparams((1, 2, SAMPLE_RATE, 0, 'NONE', ''))
+            out.writeframes(np.full(SAMPLE_RATE * 20, 8192, dtype='<i2').tobytes())
+        data.seek(0)
+        with wave.open(data, 'rb') as stream:
+            audio = WavClips(stream)
+            clip = speech_audio(audio, dict(start=3, end=20))
+            self.assertEqual(len(clip), SAMPLE_RATE * 15)
+            self.assertEqual(stream.tell(), SAMPLE_RATE * 18)
+            np.testing.assert_allclose(clip, 0.25)
+            self.assertEqual(len(speech_audio(audio, dict(start=0, end=1))), SAMPLE_RATE)
+
+    def test_bounded_clustering_assigns_other_segments(self):
+        with patch('diarize.MAX_ANCHORS', 4):
+            labels, messages = cluster_embeddings([[1, 0]] * 10, [3] * 10)
+        np.testing.assert_array_equal(labels, np.ones(10))
+        self.assertTrue(messages)
 
     def test_empty_recording_does_not_invent_a_speaker(self):
         result = diarize(np.empty(0), [], None, None)

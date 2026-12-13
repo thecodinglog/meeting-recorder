@@ -23,26 +23,36 @@ final class LocalCommand: @unchecked Sendable {
     }
 
     static func run(executable: URL, arguments: [String], input: String = "", environment: [String: String],
-                    timeout: TimeInterval = 180) async throws -> LocalCommandResult {
+                    timeout: TimeInterval = 180, errorLog: URL? = nil) async throws -> LocalCommandResult {
         let command = LocalCommand()
+        let tracker = ResourceUsageTracker.current
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await Task.detached(priority: .utility) {
-                try command.execute(executable: executable, arguments: arguments, input: input,
-                                    environment: environment, timeout: timeout)
+                try ResourceUsageTracker.$current.withValue(tracker) {
+                    try command.execute(executable: executable, arguments: arguments, input: input,
+                                        environment: environment, timeout: timeout, errorLog: errorLog)
+                }
             }.value
         } onCancel: { command.cancel() }
     }
 
+    /// 백업과 검증은 녹음 교체 전까지 순서대로 끝내야 한다.
+    static func runBackup(_ executable: String, arguments: [String]) throws -> Int32 {
+        try LocalCommand().execute(executable: URL(fileURLWithPath: executable), arguments: arguments,
+                                   input: "", environment: ProcessInfo.processInfo.environment,
+                                   timeout: 6 * 3600, errorLog: nil).status
+    }
+
     private func execute(executable: URL, arguments: [String], input: String,
-                         environment: [String: String], timeout: TimeInterval) throws -> LocalCommandResult {
+                         environment: [String: String], timeout: TimeInterval, errorLog: URL?) throws -> LocalCommandResult {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("MeetingRecorder-LLM-\(UUID().uuidString)")
         try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: folder) }
         let stdinURL = folder.appendingPathComponent("input.txt")
         let stdoutURL = folder.appendingPathComponent("output.txt")
-        let stderrURL = folder.appendingPathComponent("error.txt")
+        let stderrURL = errorLog ?? folder.appendingPathComponent("error.txt")
         try Data(input.utf8).write(to: stdinURL)
         try Data().write(to: stdoutURL)
         try Data().write(to: stderrURL)
@@ -54,11 +64,13 @@ final class LocalCommand: @unchecked Sendable {
         child.executableURL = executable
         child.arguments = arguments
         child.currentDirectoryURL = folder
-        child.environment = environment
+        child.environment = ProcessBudget.environment(environment)
         child.standardInput = stdin
         child.standardOutput = stdout
         child.standardError = stderr
-        child.qualityOfService = .utility
+        child.qualityOfService = .background
+        let exited = DispatchSemaphore(value: 0)
+        child.terminationHandler = { _ in exited.signal() }
         lock.lock()
         if cancelled { lock.unlock(); throw CancellationError() }
         process = child
@@ -73,21 +85,25 @@ final class LocalCommand: @unchecked Sendable {
             }
             lock.lock(); process = nil; lock.unlock()
         }
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = DispatchTime.now() + timeout
+        var budget = ProcessBudget()
+        func checkOutput() throws {
+            if try stdout.offset() > 8 * 1_024 * 1_024 || stderr.offset() > 8 * 1_024 * 1_024 {
+                throw RecordingError.invalid("프로그램 출력이 너무 커서 작업을 중단했습니다.")
+            }
+        }
         while child.isRunning {
             lock.lock(); let stopped = cancelled; lock.unlock()
             if stopped { throw CancellationError() }
-            if Date() > deadline { throw RecordingError.invalid("AI 응답 시간이 초과되었습니다. 연결 상태를 확인하고 다시 시도해 주세요.") }
-            for url in [stdoutURL, stderrURL] {
-                if (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 > 8 * 1024 * 1024 {
-                    throw RecordingError.invalid("AI 응답이 너무 커서 중단했습니다.")
-                }
-            }
-            Thread.sleep(forTimeInterval: 0.05)
+            if DispatchTime.now() >= deadline { throw RecordingError.invalid("작업 시간이 초과되었습니다. 다시 시도해 주세요.") }
+            try budget.check(child)
+            try checkOutput()
+            if exited.wait(timeout: min(deadline, .now() + .milliseconds(250))) == .success { break }
         }
         child.waitUntilExit()
         lock.lock(); let stopped = cancelled; lock.unlock()
         if stopped { throw CancellationError() }
+        try checkOutput()
         return try LocalCommandResult(status: child.terminationStatus, stdout: Data(contentsOf: stdoutURL), stderr: Data(contentsOf: stderrURL))
     }
 }

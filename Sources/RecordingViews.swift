@@ -40,8 +40,8 @@ struct RecordingPlayerCard: View {
                         Image(systemName: "checkmark.circle.fill")
                     }
                     .buttonStyle(.plain).foregroundStyle(Theme.blue)
-                    .help("입력한 이름으로 파일 이름 변경")
-                    .disabled(library.name == library.selected?.title)
+                    .help("녹음 폴더와 전체 파일 이름 변경")
+                    .disabled(!library.canApplyName)
                 }
                 .disabled(editingUnavailable || library.isBusy)
                 HStack(spacing: 10) {
@@ -103,6 +103,10 @@ struct RecordingsView: View {
         } detail: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if let message = library.message {
+                        Label(message, systemImage: "info.circle")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     if selection.count > 1 {
                         BatchRecordingWorkflow(recorder: recorder, notes: notes,
                             recordings: library.items.filter { selection.contains($0.id) })
@@ -110,6 +114,13 @@ struct RecordingsView: View {
                         RecordingEditor(library: library, editing: $editing,
                                         editingUnavailable: recorder.hasPendingWork(in: selected.folder),
                                         apply: { confirmTrim = true })
+                        if !editing {
+                            RecordingBookmarkList(library: library)
+                                .id(selected.id)
+                                .disabled(library.isBusy || recorder.hasPendingWork(in: selected.folder))
+                            TranscriptPlaybackView(library: library, notes: notes, recording: selected, libraryQuery: query)
+                                .id(selected.id)
+                        }
                         MeetingWorkflowView(notes: notes, recorder: recorder, library: library, recording: selected)
                         Text("자르기 전 원본은 녹음 저장 위치의 ‘백업’ 폴더에 ZIP으로 30일 동안 보관됩니다.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -117,7 +128,9 @@ struct RecordingsView: View {
                         ContentUnavailableView("녹음을 선택하세요", systemImage: "waveform",
                             description: Text("⌘ 키로 여러 녹음을, ⇧ 키로 연속된 녹음을 선택할 수 있습니다."))
                     }
-                    if recorder.isTranscribing {
+                    if let reason = recorder.transcriptionQueue.waitingReason {
+                        Label(reason, systemImage: "pause.circle").foregroundStyle(.secondary)
+                    } else if recorder.isTranscribing {
                         TranscriptionProgressView(source: recorder.transcribingSource?.lastPathComponent,
                             operation: recorder.transcriptionQueue.current?.request.kind.title ?? "작업",
                             queuedCount: max(0, recorder.transcribingCount - 1))
@@ -131,10 +144,6 @@ struct RecordingsView: View {
                     }
                     if let message = recorder.message, message != recorder.transcriptionError {
                         Text(message).font(.callout).foregroundStyle(.secondary)
-                    }
-                    if let message = library.message {
-                        Label(message, systemImage: "info.circle")
-                            .font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 .padding(24)
@@ -152,7 +161,7 @@ struct RecordingsView: View {
             await library.refresh()
             if selection.isEmpty, query.isEmpty, let id = library.selected?.id { selection = [id] }
             if notes.folder != library.selected?.folder { notes.load(library.selected) }
-            await notes.refreshAccounts()
+            if !LaunchMode.isCheck, notes.statuses.isEmpty { await notes.refreshAccounts() }
         }
         .task(id: selection) {
             guard selection.count == 1, let id = selection.first,
@@ -164,10 +173,15 @@ struct RecordingsView: View {
             guard !Task.isCancelled else { return }
             library.requestWaveform()
         }
-        .onChange(of: library.selected?.id) { _, id in
+        .onChange(of: library.selected) { old, updated in
+            guard old?.id != updated?.id else { return }
             editing = false
             if notes.folder != library.selected?.folder { notes.load(library.selected) }
-            if query.isEmpty, selection.count <= 1, let id { selection = [id] }
+            if let old, let updated, old.folderNumber != nil, old.folderNumber == updated.folderNumber,
+               old.folder.deletingLastPathComponent() == updated.folder.deletingLastPathComponent() {
+                query = ""
+                selection = [updated.id]
+            } else if query.isEmpty, selection.count <= 1, let id = updated?.id { selection = [id] }
         }
         .onDisappear {
             library.isBrowsingRecordings = false
@@ -181,7 +195,7 @@ struct RecordingsView: View {
             Button("전체 파일만 자르기") { applyTrim(includingTracks: false) }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("남길 구간: \(RecordingLibrary.time(library.trimStart)) – \(RecordingLibrary.time(library.trimEnd)). 원본은 먼저 압축 백업하고 30일 동안 보관합니다. 개별 트랙도 자르면 기존 회의록은 백업에 보관하고 다시 작성해야 합니다.")
+            Text("\(RecordingLibrary.time(library.trimStart)) – \(RecordingLibrary.time(library.trimEnd)) 구간을 남깁니다. 기존 전사·화자 정보·회의록·축소본은 원본과 함께 백업에 30일 동안 보관됩니다. 편집 후 전사와 회의록을 다시 작성하세요.")
         }
     }
 

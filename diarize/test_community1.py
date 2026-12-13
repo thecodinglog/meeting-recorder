@@ -25,3 +25,9 @@ class CommunityAlignmentTests(unittest.TestCase):
                              {'start': 3, 'end': 4, 'speaker': 'b'}])
         self.assertEqual(result['labels'], [1])
         self.assertEqual(label_turns([], []), {'labels': [], 'speakers': 0, 'warnings': []})
+
+    def test_unsorted_overlapping_segments_and_skipped_turns(self):
+        segments = [dict(start=20, end=24), dict(start=0, end=4), dict(start=1, end=3)]
+        turns = [dict(start=20, end=25, speaker='b'), dict(start=0, end=5, speaker='a'),
+                 dict(start=5, end=19, speaker='c')]
+        self.assertEqual(label_turns(segments, turns)['labels'], [2, 1, 1])

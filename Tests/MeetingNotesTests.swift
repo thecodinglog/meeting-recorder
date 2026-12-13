@@ -206,3 +206,39 @@ struct MeetingNotesTests {
         print("\(provider.title) 실제 구독 계정 요약 성공")
     }
 }
+
+extension MeetingNotesTests {
+    @Test func failedTranscriptWriteKeepsPreviousDocument() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var doc = TranscriptDocument(title: "회의", segments: [
+            .init(start: 1, end: 2, speaker: "화자", text: "이전 전사")
+        ])
+        let output = try MeetingDocuments.saveTranscript(doc, in: root)
+        try FileManager.default.removeItem(at: output)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        doc.segments[0].text = "저장 실패"
+        #expect(throws: (any Error).self) { try MeetingDocuments.saveTranscript(doc, in: root) }
+        #expect(try MeetingDocuments.load(in: root, title: "회의").segments.first?.text == "이전 전사")
+    }
+
+    @Test func interruptedDocumentPairRollsBackOnReopen() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let doc = TranscriptDocument(title: "회의", segments: [
+            .init(start: 1, end: 2, speaker: "화자", text: "이전 전사")
+        ])
+        let output = try MeetingDocuments.saveTranscript(doc, in: root)
+        let data = root.appendingPathComponent(MeetingDocuments.dataName)
+        let journal = root.appendingPathComponent(".meeting-documents-pending")
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+        try Data().write(to: journal.appendingPathComponent("v1"))
+        try FileManager.default.moveItem(at: data, to: journal.appendingPathComponent("old-" + MeetingDocuments.dataName))
+        try Data("새 JSON".utf8).write(to: data)
+        try Data("새 전사".utf8).write(to: journal.appendingPathComponent("new-" + MeetingDocuments.transcriptName))
+        #expect(try MeetingDocuments.load(in: root, title: "회의").segments == doc.segments)
+        #expect(try String(contentsOf: output, encoding: .utf8) == doc.text())
+        #expect(!FileManager.default.fileExists(atPath: journal.path))
+        try DocumentTransaction.repair(in: root)
+    }
+}

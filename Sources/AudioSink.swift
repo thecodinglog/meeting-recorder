@@ -16,16 +16,17 @@ final class AudioSink: NSObject, @unchecked Sendable {
     private var microphoneResumeTime: CMTime = .negativeInfinity
     private var inputFailure: Error?
     private var journal: RecordingJournal?
+    private var verifiedTracks = Set<URL>()
 
     // 마지막으로 읽어 간 뒤의 최대 소리 크기(0~1)
     private let levelLock = NSLock()
     private var systemPeak: Float = 0
     private var microphonePeak: Float = 0
 
-    init(folder: URL) {
+    init(folder: URL, canAppend: @escaping (AVAssetWriterInput) -> Bool = { $0.isReadyForMoreMediaData }) {
         self.folder = folder
-        system = TrackWriter(url: folder.appendingPathComponent("시스템.m4a"))
-        microphone = TrackWriter(url: folder.appendingPathComponent("마이크.m4a"))
+        system = TrackWriter(url: folder.appendingPathComponent("시스템.m4a"), canAppend: canAppend)
+        microphone = TrackWriter(url: folder.appendingPathComponent("마이크.m4a"), canAppend: canAppend)
     }
 
     func setMicrophoneMuted(_ muted: Bool, at time: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) {
@@ -109,16 +110,33 @@ final class AudioSink: NSObject, @unchecked Sendable {
         if let inputFailure { errors.append("오디오 입력 저장 실패: \(inputFailure.localizedDescription)") }
         do { try journal?.finish() }
         catch { errors.append("복구 원본 저장 실패: \(error.localizedDescription)") }
-        for (name, writer) in [("시스템", system), ("마이크", microphone)] {
-            if let track = await writer.finish() { tracks.append(track) }
-            if let error = writer.error { errors.append("\(name) 저장 실패: \(error)") }
+        let canRecover = errors.isEmpty
+        for (name, channels) in RecordingJournal.names {
+            let writer = channels == 1 ? microphone : system
+            guard writer.receivedFrames > 0 else { continue }
+            if let track = await writer.finish() {
+                tracks.append(track)
+            } else if canRecover, let journal {
+                // 인코더가 밀려도 캡처 큐에서 기다리거나 버퍼를 쌓지 않는다.
+                do {
+                    let track = try await RecordingRecovery.restoreTrack(name: name, channels: channels,
+                        directory: journal.directory, destination: writer.url, expectedFrames: writer.receivedFrames)
+                    tracks.append(track)
+                } catch { errors.append("\(name) 복구 실패: \(error.localizedDescription)") }
+            } else {
+                errors.append("\(name) 저장 실패: \(writer.error ?? "녹음 원본을 확인하세요.")")
+            }
         }
+        if errors.isEmpty { verifiedTracks = Set(tracks.map(\.url)) }
         return (tracks, errors)
     }
 
     /// 합본과 트랙 저장까지 성공한 뒤에만 복구 원본을 제거한다.
     func completeRecovery(tracks: [Track]) throws {
-        try journal?.complete(tracks: tracks, folder: folder)
+        guard let journal, !verifiedTracks.isEmpty, verifiedTracks == Set(tracks.map(\.url)) else {
+            throw RecordingError.invalid("저장을 확인하지 못해 복구 원본을 보관했습니다.")
+        }
+        try journal.complete(tracks: tracks, folder: folder)
     }
 }
 
@@ -136,20 +154,32 @@ final class TrackWriter {
     private var input: AVAssetWriterInput?
     private var startTime: CMTime?
     private(set) var error: String?
+    private(set) var receivedFrames: Int64 = 0
+    private var writtenFrames: Int64 = 0
+    private let canAppend: (AVAssetWriterInput) -> Bool
 
-    init(url: URL) {
+    init(url: URL, canAppend: @escaping (AVAssetWriterInput) -> Bool = { $0.isReadyForMoreMediaData }) {
         self.url = url
+        self.canAppend = canAppend
     }
 
     func append(_ sampleBuffer: CMSampleBuffer) {
-        if writer == nil, error == nil { setUp(with: sampleBuffer) }
+        receivedFrames += Int64(sampleBuffer.numSamples)
+        guard error == nil else { return }
+        if writer == nil { setUp(with: sampleBuffer) }
         guard let writer, let input else { return }
         guard writer.status == .writing else { return noteFailure(writer) }
-        if input.isReadyForMoreMediaData, !input.append(sampleBuffer) { noteFailure(writer) }
+        guard canAppend(input) else { return noteFailure(writer, "인코더 지연으로 저장 시 원본에서 복구합니다.") }
+        guard input.append(sampleBuffer) else { return noteFailure(writer) }
+        writtenFrames += Int64(sampleBuffer.numSamples)
     }
 
     func finish() async -> Track? {
         guard let writer, let input, let startTime else { return nil }
+        guard error == nil, receivedFrames == writtenFrames else {
+            if writer.status == .writing { writer.cancelWriting() }
+            return nil
+        }
         guard writer.status == .writing else {
             noteFailure(writer)
             return nil
@@ -158,6 +188,11 @@ final class TrackWriter {
         await writer.finishWriting()
         guard writer.status == .completed else {
             noteFailure(writer)
+            return nil
+        }
+        guard let duration = try? await RecordingStore.duration(url),
+              duration + 0.1 >= Double(writtenFrames) / 48_000 else {
+            noteFailure(writer, "저장된 음성이 입력보다 짧아 복구 원본을 사용합니다.")
             return nil
         }
         return Track(url: url, startTime: startTime)
