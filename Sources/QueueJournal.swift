@@ -45,7 +45,7 @@ final class QueueJournal {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         file = directory.appendingPathComponent("pending.json")
-        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             close(fd)
@@ -54,7 +54,7 @@ final class QueueJournal {
         descriptor = fd
     }
 
-    deinit { close(descriptor) }
+    deinit { flock(descriptor, LOCK_UN); close(descriptor) }
 
     func checkpoint(_ id: UUID) -> URL {
         file.deletingLastPathComponent().appendingPathComponent("\(id.uuidString).checkpoint")

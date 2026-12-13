@@ -180,7 +180,7 @@ private struct ResourceReadout: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("앱 CPU와 메모리").fontWeight(.medium)
+                Text("앱과 외부 작업의 CPU·메모리").fontWeight(.medium)
                 Spacer()
                 Button(reading ? "측정 중…" : "지금 측정") {
                     reading = true
@@ -189,20 +189,23 @@ private struct ResourceReadout: View {
             if let summary {
                 Text(summary).font(.callout.monospacedDigit())
             }
-            Text("버튼을 누르면 1초간 앱 본체를 측정합니다. CPU는 한 코어를 100%로 표시합니다.")
+            Text("1초간 앱과 실행 중인 외부 작업을 합산합니다. CPU는 한 코어를 100%로 표시합니다.")
+                .font(.caption).foregroundStyle(.secondary)
+            Text("5초 평균 CPU 150% 또는 메모리 \(ProcessBudget.memoryLimit / 1_048_576) MiB를 넘으면 사용량이 가장 큰 외부 작업을 중단합니다. 녹음은 계속됩니다.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .task(id: reading) {
             guard reading else { return }
             defer { reading = false }
-            let start = ResourceSample.read()
+            let start = await RunningCommands.shared.snapshot()
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            guard let start, let end = ResourceSample.read() else {
+            guard let start, let end = await RunningCommands.shared.snapshot() else {
                 summary = "사용량을 확인하지 못했습니다."
                 return
             }
-            summary = String(format: "CPU %.1f%%   ·   메모리 %.1f MiB",
-                             end.percentage(since: start), Double(end.memory) / 1_048_576)
+            summary = String(format: "합계  CPU %.1f%%  ·  %.1f MiB\n앱 본체  CPU %.1f%%  ·  %.1f MiB",
+                             end.percentage(since: start), Double(end.memory) / 1_048_576,
+                             end.app.percentage(since: start.app), Double(end.app.memory) / 1_048_576)
         }
     }
 }

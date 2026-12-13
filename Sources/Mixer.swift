@@ -74,6 +74,7 @@ enum Mixer {
         let source: AVAssetReaderAudioMixOutput
         let input: AVAssetWriterInput
         private var finished = false
+        private var pace = FileProcessingPace(.mix)
 
         init(_ source: AVAssetReaderAudioMixOutput, _ input: AVAssetWriterInput) {
             self.source = source
@@ -96,6 +97,7 @@ enum Mixer {
                             done.resume(returning: appended == nil)
                             return
                         }
+                        pace.waitIfNeeded()
                     }
                 }
             }

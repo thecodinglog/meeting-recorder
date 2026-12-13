@@ -61,7 +61,7 @@ final class ResourceMonitor {
     }
 }
 
-/// 한 작업에서 순서대로 실행한 자식 프로세스의 최대 메모리 표본을 보관한다.
+/// 한 작업이 실행한 프로그램과 그 하위 프로세스의 합산 메모리 최댓값을 보관한다.
 final class ResourceUsageTracker: @unchecked Sendable {
     @TaskLocal static var current: ResourceUsageTracker?
     private let lock = NSLock()
@@ -77,6 +77,7 @@ struct ResourceSample {
     let time: UInt64
     let cpu: UInt64
     let memory: UInt64
+    var started: UInt64 = 0
 
     static func read(_ pid: pid_t = getpid()) -> Self? {
         var usage = rusage_info_v4()
@@ -87,7 +88,7 @@ struct ResourceSample {
         }
         guard status == 0 else { return nil }
         return Self(time: mach_absolute_time(), cpu: usage.ri_user_time + usage.ri_system_time,
-                    memory: max(usage.ri_phys_footprint, usage.ri_resident_size))
+                    memory: max(usage.ri_phys_footprint, usage.ri_resident_size), started: usage.ri_proc_start_abstime)
     }
 
     func percentage(since prior: Self) -> Double {

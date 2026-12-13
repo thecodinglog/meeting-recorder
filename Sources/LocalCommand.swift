@@ -12,14 +12,9 @@ struct LocalCommandResult {
 final class LocalCommand: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var process: Process?
 
     func cancel() {
-        lock.lock()
-        cancelled = true
-        let running = process
-        lock.unlock()
-        if let running, running.isRunning { running.terminate() }
+        lock.withLock { cancelled = true }
     }
 
     static func run(executable: URL, arguments: [String], input: String = "", environment: [String: String],
@@ -73,20 +68,11 @@ final class LocalCommand: @unchecked Sendable {
         child.terminationHandler = { _ in exited.signal() }
         lock.lock()
         if cancelled { lock.unlock(); throw CancellationError() }
-        process = child
         do { try child.run() } catch { lock.unlock(); throw error }
         lock.unlock()
-        defer {
-            if child.isRunning {
-                child.terminate()
-                Thread.sleep(forTimeInterval: 0.2)
-                if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-                child.waitUntilExit()
-            }
-            lock.lock(); process = nil; lock.unlock()
-        }
+        defer { ProcessBudget.stop(child) }
         let deadline = DispatchTime.now() + timeout
-        var budget = ProcessBudget()
+        let budget = ProcessBudget()
         func checkOutput() throws {
             if try stdout.offset() > 8 * 1_024 * 1_024 || stderr.offset() > 8 * 1_024 * 1_024 {
                 throw RecordingError.invalid("프로그램 출력이 너무 커서 작업을 중단했습니다.")

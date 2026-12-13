@@ -106,6 +106,110 @@ struct RecordingSearchTests {
 }
 
 extension RecordingSearchTests {
+    private func placeholders(_ count: Int, in root: URL) -> [SavedRecording] {
+        (0..<count).map { i in
+            let folder = root.appendingPathComponent("녹음\(i)", isDirectory: true)
+            return SavedRecording(folder: folder, title: folder.lastPathComponent,
+                                  audio: folder.appendingPathComponent("전체.m4a"), createdAt: Date(timeIntervalSince1970: 0),
+                                  mainOffset: 0, transcriptOutdated: false)
+        }
+    }
+
+    @Test func oneChangedMemoAmongOneThousandSkipsAllOtherFileChecksAndScoring() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let large = try item("장기 회의", in: root)
+        let changed = try item("수정할 회의", in: root)
+        let text = String(repeating: " ", count: 520 * 1_024) + "콘퍼런스"
+        try text.write(to: large.folder.appendingPathComponent(MeetingDocuments.transcriptName),
+                       atomically: true, encoding: .utf8)
+        // 마지막 두 녹음은 512개 한도 밖에 있고, 긴 전사는 본문 캐시 한도도 넘는다.
+        let items = placeholders(998, in: root) + [large, changed]
+        let index = RecordingSearchIndex(cacheLimit: 16)
+        let first = UUID(), next = UUID()
+        let initial = try await index.search("콘퍼런스", in: items, revision: first)
+        #expect(initial.map(\.recording) == [large])
+        #expect(await index.lastWork == RecordingSearchIndex.Work(inspected: 1_000, scored: 1_000))
+        let memo = try MeetingMemo(text: "콘퍼런스 참석", tagInput: "")
+        try memo.save(for: changed, replacing: MeetingMemo())
+        let hits = try await index.search("콘퍼런스", in: items, revision: next,
+                                          changes: .init(since: first, folders: [changed.folder]))
+        #expect(hits.map(\.recording) == [changed, large])
+        #expect(hits.map(\.source) == ["메모·태그", "전사"])
+        #expect(await index.lastWork == RecordingSearchIndex.Work(inspected: 1, scored: 1))
+        #expect(await index.cachedScoreCount == 1_000)
+        let repeated = try await index.search("콘퍼런스", in: items, revision: next)
+        #expect(repeated == hits)
+        #expect(await index.lastWork == RecordingSearchIndex.Work())
+    }
+
+    @Test func changedQueryReusesUnchangedIndexAndStaleRevisionForcesFullCheck() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let one = try item("첫 회의", in: root), two = try item("둘째 회의", in: root)
+        let file = one.folder.appendingPathComponent(MeetingDocuments.minutesName)
+        try "초안 검토".write(to: file, atomically: true, encoding: .utf8)
+        let index = RecordingSearchIndex()
+        let first = UUID(), next = UUID(), last = UUID()
+        _ = try await index.search("초안", in: [one, two], revision: first)
+        let hits = try await index.search("검토", in: [one, two], revision: next,
+                                          changes: .init(since: first, folders: [two.folder]))
+        #expect(hits.map(\.recording) == [one])
+        #expect(await index.lastWork == RecordingSearchIndex.Work(inspected: 1, scored: 2))
+        try "최종 승인".write(to: file, atomically: true, encoding: .utf8)
+        let stale = try await index.search("검토", in: [one, two], revision: last,
+                                           changes: .init(since: first, folders: []))
+        #expect(stale.isEmpty)
+        #expect(await index.lastWork == RecordingSearchIndex.Work(inspected: 2, scored: 2))
+        let subset = try await index.search("검토", in: [two], revision: UUID(),
+                                            changes: .init(since: last, folders: [one.folder]))
+        #expect(subset.isEmpty)
+        #expect(await index.cachedScoreCount == 1)
+    }
+
+    @Test func memoryPressureReleasesSearchContentsAndReopensSameQuery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recording = try item("기획 회의", in: root)
+        let file = recording.folder.appendingPathComponent(MeetingDocuments.transcriptName)
+        try "일정 확인".write(to: file, atomically: true, encoding: .utf8)
+        let index = RecordingSearchIndex()
+        let revision = UUID()
+        let original = try await index.search("일정", in: [recording], revision: revision)
+        #expect(original.count == 1)
+        #expect(await index.cachedBytes > 0)
+        #expect(await index.cachedIndexBytes > 0)
+        #expect(await index.cachedScoreCount == 1)
+        await index.releaseMemory()
+        #expect(await index.cachedBytes == 0)
+        #expect(await index.cachedIndexBytes == 0)
+        #expect(await index.cachedScoreCount == 0)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await index.search("일정", in: [recording], revision: revision)
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        #expect(await index.cachedScoreCount == 0)
+        try "다른 내용".write(to: file, atomically: true, encoding: .utf8)
+        let resumed = try await index.search("일정", in: [recording], revision: revision)
+        #expect(resumed.isEmpty)
+        #expect(await index.lastWork == RecordingSearchIndex.Work(inspected: 1, scored: 1))
+    }
+
+    @Test func boundsSavedScoresAndPreservesListOrderForTies() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let items = placeholders(RecordingSearchIndex.scoreLimit + 2, in: root)
+        let index = RecordingSearchIndex()
+        let revision = UUID()
+        let initial = try await index.search("녹음", in: items, revision: revision)
+        #expect(initial.map(\.recording) == items)
+        #expect(await index.cachedScoreCount == RecordingSearchIndex.scoreLimit)
+        let reversed = Array(items.reversed())
+        let hits = try await index.search("녹음", in: reversed, revision: revision)
+        #expect(hits.map(\.recording) == reversed)
+        #expect(await index.lastWork == RecordingSearchIndex.Work(inspected: 2, scored: 2))
+    }
+
     @Test func cacheLimitKeepsLargeFilesSearchableAcrossBlocks() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

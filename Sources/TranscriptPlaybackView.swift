@@ -68,7 +68,9 @@ private struct TranscriptReader: View {
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
-            if expanded {
+            if expanded && library.underMemoryPressure {
+                Text("메모리 여유가 생기면 발화 검색을 다시 시작합니다.").font(.callout).foregroundStyle(.secondary)
+            } else if expanded {
                 contents
                     .onChange(of: input) { previous, current in
                         let changes = library.documentChanges(since: previous.revision, includingMemos: false)
@@ -97,6 +99,9 @@ private struct TranscriptReader: View {
         }
         .onChange(of: expanded) { _, visible in
             if !visible { index = nil; results = [] }
+        }
+        .onChange(of: library.underMemoryPressure) { _, limited in
+            if limited { index = nil; results = []; loading = false }
         }
     }
 

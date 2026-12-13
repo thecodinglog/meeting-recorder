@@ -162,6 +162,13 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             guard let self else { return false }
             return !self.recovering && !self.hasPendingWork(in: folder)
         }
+        library.allowBackupRestore = { [weak self] in self?.canChangeStorage == true }
+        library.onBackupRestore = { [weak self] restoring in
+            guard let self else { return }
+            self.recovering = restoring
+            self.isSaving = restoring
+            if !restoring { self.finishQuitIfReady() }
+        }
         if !LaunchMode.isCheck, queue == nil {
             resources = ResourceMonitor()
             resources?.onChange = { [weak self] in self?.updateResourceHolds() }
@@ -521,6 +528,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     private func updateResourceHolds() {
+        library.setMemoryPressure(resources?.underPressure == true)
         transcriptionQueue.setResourceHolds(recording: waitUntilRecorded && (isStarting || isRecording),
                                             battery: waitForPower && resources?.onBattery == true,
                                             memory: resources?.underPressure == true)

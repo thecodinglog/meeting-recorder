@@ -34,6 +34,29 @@ private struct RecordingFixture {
 }
 
 struct RecordingStoreTests {
+    @Test @MainActor func memoryPressureReleasesAnalysisWithoutDroppingSelectionOrPlaybackPosition() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        let original = try #require(library.selected)
+        library.seek(to: 1.2)
+        library.requestWaveform()
+        library.setMemoryPressure(true)
+        library.requestWaveform()
+        #expect(library.underMemoryPressure && !library.isLoadingWaveform && library.waveform.isEmpty)
+        #expect(!library.canRestoreBackup)
+        #expect(library.selected == original && library.position == 1.2)
+        library.setMemoryPressure(false)
+        for _ in 0..<150 where library.isLoadingWaveform { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(library.waveform.count == 900)
+        #expect(library.canRestoreBackup)
+        library.hideWaveform()
+        library.setMemoryPressure(true)
+        library.setMemoryPressure(false)
+        #expect(library.waveform.isEmpty && !library.isLoadingWaveform)
+    }
+
     @Test func playbackHistoryFollowsRenameButIgnoresStaleOrFinishedPositions() async throws {
         let f = try RecordingFixture()
         defer { f.remove() }

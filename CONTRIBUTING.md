@@ -22,11 +22,17 @@ git diff --check
 
 ```sh
 MR_AUDIO_PROBE=realtime swift test -c release --jobs 2 --filter syntheticResourceProbe
+MR_AUDIO_PROBE=sustained swift test -c release --jobs 2 --filter syntheticResourceProbe
+MR_AUDIO_PROBE=hour swift test -c release --jobs 2 --filter syntheticResourceProbe
 MR_AUDIO_PROBE=burst swift test -c release --jobs 2 --filter syntheticResourceProbe
 MR_AUDIO_PROBE=whisper swift test -c release --jobs 2 --filter syntheticResourceProbe
 ```
 
-`realtime`은 마이크와 시스템 입력을 30초간 실시간으로 보내고, `burst`는 30초 분량을 한 트랙에 연속으로 보냅니다. 두 경우 모두 저장한 파일의 길이를 검사합니다. 실시간 입력의 한 코어 기준 평균 CPU 사용률은 `captureCPUSeconds / 30 × 100`입니다. `peakRSSMiB`는 테스트 프로세스의 최대 상주 메모리입니다. 앱 화면과 실제 오디오 장치의 비용은 별도로 측정하세요. `whisper`는 설치된 로컬 모델에 합성 오디오 6초를 전달하고 자식 프로세스의 사용량을 따로 출력합니다.
+`realtime`은 30초, `sustained`는 2분 동안 마이크와 시스템 입력을 실시간으로 보냅니다. `hour`는 1시간 분량을 20배속으로 입력하며 임시 공간을 약 1.1GB 씁니다. 두 트랙과 합본 길이, 복구 원본의 바이트 수, 0.25초 이상 입력이 끊긴 횟수, 저장 후 복구 폴더 정리를 확인합니다.
+
+한 코어 기준 평균 CPU 사용률은 `captureCPUSeconds / elapsed(초) × 100`입니다. `maxWindowCPU`는 입력 중 5초 단위로 측정한 CPU 사용률의 최댓값입니다. 저장 단계는 별도로 측정합니다. `peakRSSMiB`는 저장까지 포함한 테스트 프로세스의 최대 상주 메모리입니다. 앱 화면과 실제 오디오 장치의 비용은 별도로 측정하세요.
+
+`burst`는 30초 분량을 한 트랙에 연속으로 보냅니다. `whisper`는 6초짜리 합성음을 로컬 전사 경로에 전달하고 자식 프로세스의 사용량을 출력합니다. 음성 감지 결과가 무음이면 Whisper 모델 실행을 건너뜁니다.
 
 ### 휴지통 이동 검증
 

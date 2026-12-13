@@ -91,7 +91,7 @@ final class TranscriptionQueue: ObservableObject {
         fileprivate var requestedManually = false
         fileprivate var dependency: UUID?
         fileprivate var retryBeforeMinutes: Request?
-        fileprivate var destination: URL?
+        fileprivate(set) var destination: URL?
 
         var source: URL { request.source }
 

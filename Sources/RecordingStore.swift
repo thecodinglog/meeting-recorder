@@ -27,6 +27,7 @@ struct SavedRecording: Identifiable, Equatable, Sendable {
     let transcriptOutdated: Bool
     var editID: UUID?
     var folderNumber: UInt64?
+    var favorite = false
 
     private var trackOffsets: [String: Double] {
         (try? RecordingInfo.readMetadata(folder.appendingPathComponent(".tracks.json")))
@@ -214,7 +215,8 @@ actor RecordingStore {
         return SavedRecording(folder: folder, title: info?.title ?? folder.lastPathComponent,
                               audio: audio, createdAt: created, mainOffset: info?.mainOffset ?? 0,
                               transcriptOutdated: info?.transcriptOutdated ?? false, editID: info?.editID,
-                              folderNumber: attributes[.systemFileNumber] as? UInt64)
+                              folderNumber: attributes[.systemFileNumber] as? UInt64,
+                              favorite: RecordingFavorite.isMarked(in: files))
     }
 
     /// 대화상자가 열린 사이 같은 경로에 다른 녹음이 생기면 작업을 중단한다.

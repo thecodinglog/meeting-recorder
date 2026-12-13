@@ -140,16 +140,24 @@ struct RecordingSpaceView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var report = RecordingSpace()
     @State private var selected = Set<URL>()
-    @State private var backups = false
+    @State var backups = false
     @State private var loading = true
     @State private var confirming = false
+    @State private var restoration: RecordingSpace.Entry?
+    @State private var restoreTask: Task<Void, Never>?
     @State private var notice: String?
     @State private var refresh = UUID()
 
     private var rows: [RecordingSpace.Entry] { backups ? report.backups : report.recordings }
     private var targets: [RecordingSpace.Entry] { rows.filter { selected.contains($0.id) } }
     private var free: Int64 { targets.reduce(0) { $0 + ($1.removable?.bytes ?? 0) } }
-    private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+    private func size(_ bytes: Int64) -> String {
+        bytes == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private func dateLabel(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: "ko_KR")))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -164,7 +172,7 @@ struct RecordingSpaceView: View {
                 Text("녹음 \(report.recordings.count)개").tag(false)
                 Text("편집 전 ZIP 백업 \(report.backups.count)개").tag(true)
             }.pickerStyle(.segmented).labelsHidden().onChange(of: backups) { selected = [] }
-            Text(backups ? "선택한 백업 ZIP만 휴지통으로 옮깁니다. 현재 녹음은 유지합니다." :
+            Text(backups ? "복원하면 편집 전 녹음이 새 폴더에 추가됩니다. 현재 녹음과 백업 ZIP은 그대로 남습니다." :
                  "녹음별 파일 크기를 합산했습니다. 선택한 공유용 축소본만 정리하고 원본과 문서는 유지합니다.")
                 .font(.callout).foregroundStyle(.secondary)
             if report.unavailable > 0 { Text("읽을 수 없는 폴더 \(report.unavailable)개를 제외했습니다.").foregroundStyle(.orange) }
@@ -175,7 +183,7 @@ struct RecordingSpaceView: View {
                     })).toggleStyle(.checkbox).labelsHidden().disabled(entry.removable == nil)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(entry.title).lineLimit(1).fontWeight(.medium)
-                        Text(entry.date.formatted(date: .abbreviated, time: .shortened))
+                        Text(dateLabel(entry.date))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -183,9 +191,15 @@ struct RecordingSpaceView: View {
                         Text("축소본 \(size(compact.bytes))").font(.caption).foregroundStyle(.secondary)
                     }
                     Text(size(entry.bytes)).monospacedDigit()
+                    if backups {
+                        Button("복원…") { restoration = entry }
+                            .buttonStyle(.bordered).controlSize(.small)
+                            .disabled(!library.canRestoreBackup || restoreTask != nil)
+                            .help("편집 전 원본을 별도 녹음으로 복원")
+                    }
                     Button("Finder에서 보기", systemImage: "folder") {
                         NSWorkspace.shared.activateFileViewerSelecting([entry.recording?.folder ?? entry.removable?.url ?? entry.id])
-                    }.labelStyle(.iconOnly)
+                    }.labelStyle(.iconOnly).buttonStyle(.borderless)
                 }.padding(.vertical, 4)
             }
             .overlay {
@@ -193,7 +207,16 @@ struct RecordingSpaceView: View {
                 else if rows.isEmpty { Text("표시할 파일이 없습니다.").foregroundStyle(.secondary) }
             }
             .disabled(loading || library.isBusy)
-            if let notice { Text(notice).font(.callout).textSelection(.enabled) }
+            if let restoreTask {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("백업 파일을 확인하고 원본을 복원하고 있습니다…").font(.callout)
+                    Spacer()
+                    Button("복원 취소") { restoreTask.cancel() }
+                }
+            } else if let notice {
+                Text(notice).font(.callout).textSelection(.enabled)
+            }
             HStack {
                 Text("선택 \(selected.count)개 · \(size(free))").monospacedDigit()
                 Spacer()
@@ -201,7 +224,11 @@ struct RecordingSpaceView: View {
                     .disabled(loading || selected.isEmpty || library.isBusy)
             }
         }.padding(24).frame(width: 630, height: 500)
-        .interactiveDismissDisabled(library.isBusy)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .interactiveDismissDisabled(library.isBusy || restoreTask != nil)
+        .onChange(of: library.underMemoryPressure) { _, limited in
+            if limited { restoreTask?.cancel() }
+        }
         .task(id: refresh, priority: .utility) {
             loading = true
             selected = []
@@ -211,6 +238,26 @@ struct RecordingSpaceView: View {
                 report = current
                 loading = false
             } catch { if !Task.isCancelled { notice = error.localizedDescription; loading = false } }
+        }
+        .alert("편집 전 원본을 복원할까요?", isPresented: Binding(
+            get: { restoration != nil }, set: { if !$0 { restoration = nil } }
+        ), presenting: restoration) { entry in
+            Button("새 녹음으로 복원") {
+                restoreTask = Task(priority: .utility) {
+                    defer { restoreTask = nil; refresh = UUID() }
+                    do {
+                        let restored = try await library.restoreBackup(entry)
+                        notice = "‘\(restored.title)’을 녹음 목록에 추가했습니다."
+                    } catch is CancellationError {
+                        notice = library.underMemoryPressure
+                            ? "메모리 여유가 부족해 복원을 중단했습니다. 백업은 보관했습니다."
+                            : "복원을 취소했습니다. 백업은 보관했습니다."
+                    } catch { notice = error.localizedDescription }
+                }
+            }
+            Button("취소", role: .cancel) {}
+        } message: { entry in
+            Text("‘\(entry.title)’의 \(dateLabel(entry.date)) 백업을 같은 저장 위치에 복원합니다. 현재 녹음과 백업 ZIP을 유지합니다.")
         }
         .confirmationDialog("\(backups ? "편집 전 ZIP 백업" : "공유용 축소본") \(targets.count)개를 휴지통으로 옮길까요?",
                             isPresented: $confirming, titleVisibility: .visible) {

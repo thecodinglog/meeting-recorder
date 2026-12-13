@@ -99,12 +99,13 @@ enum DocumentTransaction {
     }
 
     static func exclusively(in folder: URL, _ operation: () throws -> Void) throws {
-        let fd = open(folder.path, O_RDONLY | O_DIRECTORY)
+        let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             throw RecordingError.invalid("이 녹음의 문서를 저장하고 있습니다. 잠시 후 다시 시도하세요.")
         }
+        defer { flock(fd, LOCK_UN) }
         try operation()
     }
 }

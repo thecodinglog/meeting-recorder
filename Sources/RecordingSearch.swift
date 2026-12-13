@@ -1,6 +1,6 @@
 import Foundation
 
-struct RecordingSearchHit: Sendable {
+struct RecordingSearchHit: Sendable, Equatable {
     let recording: SavedRecording
     let source: String
 }
@@ -31,6 +31,16 @@ struct RecordingTextQuery {
 
 /// 목록과 문서가 바뀐 경우에만 파일 상태를 확인하고, 변경된 문서만 다시 색인한다.
 actor RecordingSearchIndex {
+    struct Changes: Sendable {
+        let since: UUID
+        let folders: Set<URL>
+    }
+
+    struct Work: Equatable, Sendable {
+        var inspected = 0
+        var scored = 0
+    }
+
     private struct FileStamp: Equatable {
         let url: URL
         let modified: Date?
@@ -57,7 +67,8 @@ actor RecordingSearchIndex {
             if (stamp.size ?? 0) > 512 * 1_024 {
                 return Self(stamp: stamp, field: SearchField(largeDocument: stamp.url))
             }
-            guard let text = try? String(contentsOf: stamp.url, encoding: .utf8) else { return nil }
+            guard let data = try? RecordingInfo.readMetadata(stamp.url),
+                  let text = String(data: data, encoding: .utf8) else { return nil }
             return Self(stamp: stamp, field: SearchField(text))
         }
 
@@ -75,15 +86,19 @@ actor RecordingSearchIndex {
         let transcript: Document?
         let minutes: Document?
         let memo: Document?
-        let revision: UUID
+        var needsRefresh = false
         var documentBytes: Int {
             let documents = (transcript?.stamp.size ?? 0) + (minutes?.stamp.size ?? 0)
             return documents + (memo?.stamp.size ?? 0)
         }
 
-        init(_ item: SavedRecording, previous: Self?, revision: UUID) {
+        var indexBytes: Int {
+            let documents = (transcript?.field.estimatedBytes ?? 0) + (minutes?.field.estimatedBytes ?? 0)
+            return documents + (memo?.field.estimatedBytes ?? 0) + name.estimatedBytes
+        }
+
+        init(_ item: SavedRecording, previous: Self?) throws {
             recording = item
-            self.revision = revision
             if let previous, previous.recording == item {
                 name = previous.name
             } else {
@@ -102,48 +117,111 @@ actor RecordingSearchIndex {
             }
             transcript = Document.load(stamp(MeetingDocuments.transcriptName) ?? stamp(MeetingDocuments.legacyTranscriptName),
                                        previous: previous?.transcript)
+            try Task.checkCancellation()
             minutes = Document.load(stamp(MeetingDocuments.minutesName), previous: previous?.minutes)
+            try Task.checkCancellation()
             memo = Document.memo(stamp(MeetingMemo.fileName), previous: previous?.memo)
         }
     }
 
+    // 본문 색인에서 빠진 큰 문서도 같은 검색어의 점수만 있으면 다시 열 필요가 없다.
+    private struct Score {
+        let recording: SavedRecording
+        let value: Int
+        let source: String
+    }
+    static let scoreLimit = 2_048
+    private var scoredQuery: String?
+    private var scores: [URL: Score] = [:]
+    var cachedScoreCount: Int { scores.count }
+    private(set) var lastWork = Work()
     private var entries: [URL: Entry] = [:]
     private var lastRevision: UUID?
     private let cacheLimit: Int
     private(set) var cachedBytes = 0
+    private(set) var cachedIndexBytes = 0
+    private let indexLimit = 8 * 1_024 * 1_024
 
     init(cacheLimit: Int = 4 * 1_024 * 1_024) {
-        self.cacheLimit = cacheLimit
+        self.cacheLimit = max(0, cacheLimit)
     }
 
-    func search(_ query: String, in recordings: [SavedRecording], revision: UUID) throws -> [RecordingSearchHit] {
+    func releaseMemory() {
+        entries.removeAll()
+        scores.removeAll()
+        scoredQuery = nil
+        lastRevision = nil
+        cachedBytes = 0
+        cachedIndexBytes = 0
+        lastWork = Work()
+    }
+
+    private func advance(to revision: UUID, recordings: [SavedRecording], changes: Changes?) throws {
+        guard lastRevision != revision else { return }
+        if let changes, changes.since == lastRevision {
+            // 전사·메모 갱신은 변경한 폴더의 점수만 버리고 다음 검색에서 해당 파일 상태를 확인한다.
+            for folder in changes.folders {
+                entries[folder]?.needsRefresh = true
+                scores[folder] = nil
+            }
+        } else {
+            // 검색이 취소됐거나 전체 목록을 다시 읽었다면 기준 버전부터 다시 맞춘다.
+            if !entries.isEmpty {
+                var retained = Set<URL>()
+                for item in recordings where entries[item.folder] != nil { retained.insert(item.folder) }
+                try Task.checkCancellation()
+                entries = entries.filter { retained.contains($0.key) }
+                for folder in retained { entries[folder]?.needsRefresh = true }
+                cachedBytes = entries.values.reduce(0) { $0 + $1.documentBytes }
+                cachedIndexBytes = entries.values.reduce(0) { $0 + $1.indexBytes }
+            }
+            scores.removeAll()
+        }
+        lastRevision = revision
+    }
+
+    func search(_ query: String, in recordings: [SavedRecording], revision: UUID,
+                changes: Changes? = nil) throws -> [RecordingSearchHit] {
+        try Task.checkCancellation()
         let matcher = RecordingTextQuery(query)
+        var work = Work()
+        defer { lastWork = work }
         if matcher.isEmpty {
             return query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? recordings.map { RecordingSearchHit(recording: $0, source: "") } : []
         }
-        if lastRevision != revision {
-            let folders = Set(recordings.map(\.folder))
-            entries = entries.filter { folders.contains($0.key) }
-            cachedBytes = entries.values.reduce(0) { $0 + $1.documentBytes }
-            lastRevision = revision
+        if scoredQuery != query {
+            scores.removeAll(keepingCapacity: true)
+            scoredQuery = query.utf8.count <= 4_096 ? query : nil
         }
+        try advance(to: revision, recordings: recordings, changes: changes)
         var results: [(score: Int, order: Int, hit: RecordingSearchHit)] = []
         for (order, recording) in recordings.enumerated() {
             try Task.checkCancellation()
+            if let score = scores[recording.folder], score.recording == recording {
+                if score.value > 0 {
+                    results.append((score.value, order, RecordingSearchHit(recording: recording, source: score.source)))
+                }
+                continue
+            }
+            work.scored += 1
             let previous = entries[recording.folder]
             let entry: Entry
-            if let previous, previous.revision == revision, previous.recording == recording {
+            if let previous, !previous.needsRefresh, previous.recording == recording {
                 entry = previous
             } else {
-                entry = autoreleasepool { Entry(recording, previous: previous, revision: revision) }
+                work.inspected += 1
+                entry = try autoreleasepool { try Entry(recording, previous: previous) }
                 if let removed = entries.removeValue(forKey: recording.folder) {
                     cachedBytes -= removed.documentBytes
+                    cachedIndexBytes -= removed.indexBytes
                 }
                 // 최신 문서부터 보관하고 한도를 넘는 항목은 이번 검색에서만 사용한다.
-                if entries.count < 512, cachedBytes + entry.documentBytes <= cacheLimit {
+                if entries.count < 512, entry.documentBytes <= cacheLimit - cachedBytes,
+                   entry.indexBytes <= indexLimit - cachedIndexBytes {
                     entries[recording.folder] = entry
                     cachedBytes += entry.documentBytes
+                    cachedIndexBytes += entry.indexBytes
                 }
             }
             var best = 0
@@ -159,10 +237,14 @@ actor RecordingSearchIndex {
                     source = label
                 }
             }
+            if scoredQuery != nil, scores.count < Self.scoreLimit || scores[recording.folder] != nil {
+                scores[recording.folder] = Score(recording: recording, value: best, source: source)
+            }
             if best > 0 {
                 results.append((best, order, RecordingSearchHit(recording: recording, source: source)))
             }
         }
+        try Task.checkCancellation()
         return results.sorted {
             $0.score == $1.score ? $0.order < $1.order : $0.score > $1.score
         }.map(\.hit)
@@ -212,6 +294,12 @@ private struct SearchField {
     let compact: String
     let wordsByLength: [Int: [String]]
     private let largeDocument: URL?
+
+    // 원문과 별도로 보관하는 정규화 문자열, 단어 배열과 길이별 묶음을 예산에 반영한다.
+    var estimatedBytes: Int {
+        let wordCount = wordsByLength.values.reduce(0) { $0 + $1.count }
+        return compact.utf8.count * 2 + wordCount * 48 + wordsByLength.count * 64
+    }
 
     init(_ text: String) {
         largeDocument = nil

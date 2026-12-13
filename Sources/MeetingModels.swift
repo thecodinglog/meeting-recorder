@@ -49,12 +49,7 @@ enum MeetingModels {
         try process.run()
         defer {
             try? input.fileHandleForWriting.close()
-            if process.isRunning {
-                process.terminate()
-                Thread.sleep(forTimeInterval: 0.1)
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            }
-            process.waitUntilExit()
+            ProcessBudget.stop(process)
         }
         func send(_ message: [String: Any]) throws {
             try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: message) + Data([10]))
@@ -62,7 +57,7 @@ enum MeetingModels {
         try send(["id": 0, "method": "initialize", "params": ["clientInfo": ["name": "meeting_recorder", "title": "Meeting Recorder", "version": "1.0"]]])
         var handled = 0, expectedID = 0
         var models: [MeetingModelOption] = []
-        var budget = ProcessBudget()
+        let budget = ProcessBudget()
         var lastSize: UInt64 = 0
         let deadline = Date().addingTimeInterval(20)
         while Date() < deadline, process.isRunning {

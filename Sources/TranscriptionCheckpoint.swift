@@ -9,7 +9,7 @@ struct TranscriptionInput {
     private let options: [String]
 
     init(file: URL, recording: SavedRecording?, track: TranscriptionTrack, engine: SpeakerEngine, maxSpeakers: Int?,
-         tools: [String] = [Transcriber.whisperPath, Transcriber.modelPath, Transcriber.vadModelPath]) throws {
+         tools: [String] = [Transcriber.whisperPath, Transcriber.modelPath, Transcriber.vadPath, Transcriber.vadModelPath]) throws {
         var inputs = [file]
         if let recording {
             var names = [RecordingInfo.fileName, ".tracks.json"]
@@ -24,7 +24,7 @@ struct TranscriptionInput {
         }
         files = inputs + tools.map { URL(fileURLWithPath: $0) }
         stamps = try files.map(Self.stamp)
-        options = ["ko-mc0-v1", track.rawValue, engine.rawValue, maxSpeakers.map(String.init) ?? "auto",
+        options = ["ko-mc0-v2", track.rawValue, engine.rawValue, maxSpeakers.map(String.init) ?? "auto",
                    recording?.editID?.uuidString ?? "", String(recording?.mainOffset ?? 0)]
     }
 

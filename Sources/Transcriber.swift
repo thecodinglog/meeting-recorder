@@ -5,6 +5,8 @@ import OSLog
 enum Transcriber {
     private static let paths = TranscriptionPaths()
     static let whisperPath = paths.whisperPath
+    static let vadPath = URL(fileURLWithPath: whisperPath).deletingLastPathComponent()
+        .appendingPathComponent("whisper-vad-speech-segments").path
     static let modelsFolder = paths.modelsFolder
     static let modelPath = modelsFolder.appendingPathComponent("ggml-large-v3-turbo.bin").path
     static let vadModelPath = modelsFolder.appendingPathComponent("ggml-silero-v5.1.2.bin").path
@@ -154,26 +156,40 @@ enum Transcriber {
 
     // MARK: - whisper
 
+    // whisper-cli의 내장 VAD는 -t와 별개로 여러 스레드를 쓴다. 감지와 인식을 한 번에 하나씩 실행한다.
+    private static func detectSpeech(_ wav: URL, diagnostic: TranscriptionDiagnostics) async throws -> VoiceActivity? {
+        guard FileManager.default.fileExists(atPath: vadModelPath) else { return nil }
+        if FileManager.default.isExecutableFile(atPath: vadPath) {
+            diagnostic.stage = "음성 구간 감지"
+            let result = try await LocalCommand.run(executable: URL(fileURLWithPath: vadPath),
+                arguments: ["-np", "-t", String(whisperThreads), "-vm", vadModelPath, "-f", wav.path],
+                environment: ProcessInfo.processInfo.environment, timeout: 600,
+                errorLog: diagnostic.work.appendingPathComponent("vad.log"))
+            if result.status == 0, let speech = VoiceActivity(result.text) { return speech }
+        }
+        let warning = "음성 감지를 사용할 수 없어 무음 구간을 포함해 전사했습니다."
+        if !diagnostic.warnings.contains(warning) { diagnostic.warnings.append(warning) }
+        return nil
+    }
+
     private static func runWhisper(_ wav: URL, speaker: String, diagnostic: TranscriptionDiagnostics) async throws -> [Segment] {
         let work = diagnostic.work
-        diagnostic.stage = "음성 인식 실행 (\(speaker))"
         let base = work.appendingPathComponent(speaker)
         let logURL = work.appendingPathComponent("\(speaker).log")
         // 이번 구간에 결과가 없을 때 직전 구간의 JSON을 다시 읽지 않도록 한다.
         let json = base.appendingPathExtension("json")
         if FileManager.default.fileExists(atPath: json.path) { try FileManager.default.removeItem(at: json) }
+        let speech = try await detectSpeech(wav, diagnostic: diagnostic)
+        if speech?.ranges.isEmpty == true { return [] }
+        diagnostic.stage = "음성 인식 실행 (\(speaker))"
 
         // -mc 0: 앞 구간 문장을 다음 구간의 힌트로 넘기지 않는다. 같은 문장을 수십 번 반복해 적는 오류가 사라지고
         // 2배 빨라진다(194초 음성 기준 40초 → 19초, 정답 대비 글자 오류 0%).
-        var arguments = [
+        let arguments = [
             "-m", modelPath, "-f", wav.path, "-l", "ko", "-mc", "0",
             "-oj", "-of", base.path, "-np",
             "-t", String(whisperThreads),
         ]
-        // 무음 구간에서 "감사합니다" 같은 헛말이 나오지 않도록 VAD로 말소리만 넘긴다.
-        if FileManager.default.fileExists(atPath: vadModelPath) {
-            arguments += ["--vad", "-vm", vadModelPath]
-        }
         try JSONEncoder().encode([whisperPath] + arguments)
             .write(to: work.appendingPathComponent("\(speaker).command.json"))
 
@@ -193,7 +209,8 @@ enum Transcriber {
         if String(data: data, encoding: .utf8) == nil {
             try diagnostic.retainWarning("음성 인식 결과의 잘못된 문자를 �로 표시했습니다. 해당 구간은 원음을 확인해 주세요.")
         }
-        return segments
+        guard let speech else { return segments }
+        return segments.filter { speech.overlaps(start: $0.start, end: $0.end) }
     }
 
     static func decodeWhisper(_ data: Data, speaker: String) throws -> [Segment] {

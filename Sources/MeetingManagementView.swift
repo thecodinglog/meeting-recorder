@@ -106,7 +106,10 @@ private struct MeetingManagementView: View {
                 Text("읽지 못한 항목이 있습니다. 프로젝트에서 해당 녹음의 안내를 확인하세요.")
                     .foregroundStyle(.orange).font(.caption)
             }
-            if mode == .search, loadedRevision != nil {
+            if mode == .search, library.underMemoryPressure {
+                ContentUnavailableView("프로젝트 검색 대기 중", systemImage: "memorychip",
+                                       description: Text("메모리 여유가 생기면 다시 검색할 수 있습니다."))
+            } else if mode == .search, loadedRevision != nil {
                 MeetingProjectSearchView(entries: entries, project: project, revision: library.documentRevision,
                                          transcripts: library.transcriptByFolder, minutes: library.minutesFolders,
                                          open: open, taskRow: taskRow)

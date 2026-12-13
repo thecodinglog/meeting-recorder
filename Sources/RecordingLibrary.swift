@@ -60,6 +60,10 @@ final class RecordingLibrary: ObservableObject {
     private var sampleRequest = UUID()
     @Published private(set) var isBusy = false
     @Published private(set) var isLoading = false
+    @Published private(set) var underMemoryPressure = false
+    @Published private var expiringBackups = false
+    var allowBackupRestore: (() -> Bool)?
+    var onBackupRestore: ((Bool) -> Void)?
     @Published var message: String?
     @Published var name = ""
     var canApplyName: Bool {
@@ -69,6 +73,7 @@ final class RecordingLibrary: ObservableObject {
     @Published var trimStart: Double = 0
     @Published var trimEnd: Double = 0
     @Published private(set) var waveform: [Float] = []
+    @Published private(set) var longSilenceSeconds: Double?
     @Published private(set) var quality: RecordingQuality?
     @Published var playbackRate: Float = 1 {
         didSet {
@@ -308,8 +313,24 @@ final class RecordingLibrary: ObservableObject {
 
     func requestWaveform() {
         waveformRequested = true
-        guard waveformTask == nil, waveform.isEmpty, let selected, duration > 0 else { return }
+        guard !underMemoryPressure, waveformTask == nil, waveform.isEmpty, let selected, duration > 0 else { return }
         startWaveform(selected, duration: duration, generation: selectionGeneration)
+    }
+
+    /// 화면에 필요한 분석만 메모리 여유가 돌아온 뒤 다시 요청한다. 재생과 녹음은 유지한다.
+    func setMemoryPressure(_ limited: Bool) {
+        guard limited != underMemoryPressure else { return }
+        underMemoryPressure = limited
+        if limited {
+            waveformTask?.cancel()
+            waveformTask = nil
+            isLoadingWaveform = false
+            waveform = []
+            longSilenceSeconds = nil
+            silence = PlaybackSilence()
+        } else if waveformRequested {
+            requestWaveform()
+        }
     }
 
     func hideWaveform() {
@@ -320,12 +341,14 @@ final class RecordingLibrary: ObservableObject {
     }
 
     private func startWaveform(_ item: SavedRecording, duration: Double, generation: UUID) {
+        guard !underMemoryPressure else { return }
         isLoadingWaveform = true
         waveformTask = Task { [weak self, waveformCache] in
             let analysis = try? await RecordingWaveform.analyze(item, duration: duration, cache: waveformCache)
             guard !Task.isCancelled, let self, self.selectionGeneration == generation else { return }
             self.silence = analysis?.silence ?? PlaybackSilence()
             self.waveform = analysis?.peaks ?? []
+            self.longSilenceSeconds = self.waveform.isEmpty ? nil : min(duration, self.silence.longSilenceSeconds)
             self.isLoadingWaveform = false
             self.waveformTask = nil
         }
@@ -493,6 +516,16 @@ final class RecordingLibrary: ObservableObject {
     var hasOtherTracks: Bool {
         guard let selected else { return false }
         return RecordingStore.trackNames.contains { FileManager.default.fileExists(atPath: selected.folder.appendingPathComponent($0).path) }
+    }
+
+    func setFavorite(_ recording: SavedRecording, enabled: Bool) {
+        guard !isBusy, !isLoading, canModify(recording), recording.favorite != enabled,
+              let index = items.firstIndex(of: recording) else { return }
+        do {
+            try RecordingFavorite.set(enabled, for: recording)
+            items[index].favorite = enabled
+            if selected?.folder == recording.folder { selected = items[index] }
+        } catch { message = error.localizedDescription }
     }
 
     func saveBookmark(_ mark: RecordingBookmark, removing: Bool = false) {
@@ -695,6 +728,32 @@ final class RecordingLibrary: ObservableObject {
         }
     }
 
+    var canRestoreBackup: Bool {
+        !isBusy && !isLoading && activeRecordingFolder == nil && !underMemoryPressure &&
+            !expiringBackups && allowBackupRestore?() != false
+    }
+
+    @discardableResult
+    func restoreBackup(_ entry: RecordingSpace.Entry) async throws -> SavedRecording {
+        guard canRestoreBackup else {
+            throw RecordingError.invalid("녹음과 진행 중인 작업이 끝나고 메모리 여유가 생기면 복원하세요.")
+        }
+        try beforeFolderChange?()
+        isBusy = true
+        onBackupRestore?(true)
+        defer { onBackupRestore?(false) }
+        do {
+            let saved = try await RecordingBackupRestore.restore(entry, roots: storageRoots)
+            isBusy = false
+            await refresh(select: saved.folder)
+            message = "‘\(saved.title)’ 녹음을 새 폴더에 복원했습니다."
+            return saved
+        } catch {
+            isBusy = false
+            throw error
+        }
+    }
+
     func cleanStorage(_ entries: [RecordingSpace.Entry]) async throws {
         guard !isBusy, !entries.isEmpty, activeRecordingFolder == nil,
               entries.compactMap(\.recording).allSatisfy(canModify) else {
@@ -718,7 +777,11 @@ final class RecordingLibrary: ObservableObject {
     }
 
     private func cleanup() async {
+        guard !isBusy, !expiringBackups else { return }
+        expiringBackups = true
+        defer { expiringBackups = false }
         for store in stores.values {
+            guard !isBusy else { return }
             do { try await store.cleanupBackups() }
             catch { audioLog.error("만료 백업 정리 실패: \(error.localizedDescription, privacy: .public)") }
         }
@@ -731,6 +794,7 @@ final class RecordingLibrary: ObservableObject {
         waveformTask?.cancel()
         waveformTask = nil
         waveform = []
+        longSilenceSeconds = nil
         silence = PlaybackSilence()
         quality = nil
         bookmarks = []

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 /// 분리 가능한 장치에는 녹음이 끝난 뒤 완성된 파일만 게시한다.
 struct RecordingDestination: Sendable {
@@ -156,7 +157,7 @@ struct RecordingDestination: Sendable {
         let names = try fm.contentsOfDirectory(atPath: working.path).filter { $0 != ".DS_Store" }
         let allowed = Set(["전체.m4a", "마이크.m4a", "시스템.m4a", ".tracks.json", RecordingInfo.fileName,
                            RecordingBookmarks.fileName, RecordingQuality.fileName, RecordingStore.compactAudioName,
-                           RecordingRanges.fileName, MeetingMemo.fileName, ".meeting-project.json",
+                           RecordingRanges.fileName, MeetingMemo.fileName, RecordingFavorite.fileName, ".meeting-project.json",
                            MeetingTransmissionLog.fileName, QueueReceipt.fileName, RetryTarget.fileName,
                            recording.audio.lastPathComponent] + MeetingDocuments.derivedNames)
         guard recording.audio.pathExtension.lowercased() == "m4a",
@@ -175,6 +176,7 @@ struct RecordingDestination: Sendable {
             if (try? Identity(stage)) == stageIdentity { try? fm.removeItem(at: stage) }
         }
         var originals: [RecordingSpace.File] = [], copies: [RecordingSpace.File] = []
+        var generatedInfo: SHA256.Digest?
         let marker = RecordingSpace.File(working.appendingPathComponent(RetryTarget.fileName))
         guard !names.contains(RetryTarget.fileName) || marker != nil else { throw changed }
         let files = names.filter { $0 != RetryTarget.fileName }
@@ -184,7 +186,9 @@ struct RecordingDestination: Sendable {
             if name == RecordingInfo.fileName && !files.contains(name) {
                 let info = RecordingInfo(title: recording.title, audioFile: recording.audio.lastPathComponent,
                                          createdAt: recording.createdAt)
-                try JSONEncoder().encode(info).write(to: copy, options: .withoutOverwriting)
+                let data = try JSONEncoder().encode(info)
+                generatedInfo = SHA256.hash(data: data)
+                try data.write(to: copy, options: .withoutOverwriting)
             } else {
                 let source = working.appendingPathComponent(name)
                 guard let original = RecordingSpace.File(source) else { throw changed }
@@ -209,11 +213,19 @@ struct RecordingDestination: Sendable {
         try Self.syncDirectory(root)
         guard try Identity(root) == targetIdentity, try Identity(destination) == stageIdentity,
               try Identity(working) == sourceIdentity else { throw changed }
+        var published: [RecordingSpace.File] = []
         for copy in copies {
             guard let final = RecordingSpace.File(destination.appendingPathComponent(copy.url.lastPathComponent)),
                   final.number == copy.number, final.bytes == copy.bytes, final.modified == copy.modified else { throw changed }
+            published.append(final)
         }
-        guard originals.allSatisfy({ RecordingSpace.File($0.url) == $0 }),
+        // 실제 공개한 경로의 파일을 다시 읽는다. 마지막 파일의 검증이 끝나기 전에는 원본을 하나도 지우지 않는다.
+        try await Self.verify(published, originals: originals, generatedInfo: generatedInfo)
+        try Task.checkCancellation()
+        guard try Identity(root) == targetIdentity, try Identity(destination) == stageIdentity,
+              try Identity(working) == sourceIdentity,
+              published.allSatisfy({ RecordingSpace.File($0.url) == $0 }),
+              originals.allSatisfy({ RecordingSpace.File($0.url) == $0 }),
               RecordingSpace.File(working.appendingPathComponent(RetryTarget.fileName)) == marker,
               Set(try fm.contentsOfDirectory(atPath: working.path).filter { $0 != ".DS_Store" }) == Set(names),
               !RecordingRecovery.isPending(in: working) else { throw changed }
@@ -224,5 +236,65 @@ struct RecordingDestination: Sendable {
         // 추가된 파일이 있다면 보존한다.
         _ = rmdir(working.path)
         return destination
+    }
+
+    private static func verify(_ published: [RecordingSpace.File], originals: [RecordingSpace.File],
+                               generatedInfo: SHA256.Digest?) async throws {
+        let worker = Task.detached(priority: .utility) {
+            for saved in published {
+                let name = saved.url.lastPathComponent
+                let expected: SHA256.Digest
+                if name == RecordingInfo.fileName, let generatedInfo {
+                    expected = generatedInfo
+                } else if let original = originals.first(where: { $0.url.lastPathComponent == name }) {
+                    expected = try original.checksum()
+                } else {
+                    throw RecordingError.invalid("저장할 원본 목록이 바뀌었습니다. Mac에 원본을 보관했습니다.")
+                }
+                guard try saved.checksum() == expected else {
+                    throw RecordingError.invalid("‘\(name)’의 저장 내용이 원본과 달라 Mac에 원본을 보관했습니다. 대상 폴더를 확인하세요.")
+                }
+            }
+        }
+        try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+    }
+}
+
+extension RecordingSpace.File {
+    /// 파일을 열기 전과 읽기를 마친 후에 같은 파일인지 확인한다. 링크와 장치 파일은 따라가지 않는다.
+    func readChecked<T>(_ body: (FileHandle) throws -> T) throws -> T {
+        let changed = RecordingError.invalid("‘\(url.lastPathComponent)’ 파일이 변경됐거나 읽을 수 없습니다.")
+        try Task.checkCancellation()
+        guard Self(url) == self else { throw changed }
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw changed }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat(), after = stat()
+        guard fstat(fd, &before) == 0, before.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              before.st_ino == number, before.st_size == bytes else { throw changed }
+        let result = try body(handle)
+        guard fstat(fd, &after) == 0, after.st_size == bytes, after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec, Self(url) == self else { throw changed }
+        return result
+    }
+
+    func checksum() throws -> SHA256.Digest {
+        try readChecked { input in
+            var digest = SHA256()
+            var remaining = bytes
+            var pace = FileProcessingPace()
+            while remaining > 0 {
+                try pace.checkpoint()
+                try autoreleasepool {
+                    guard let block = try input.read(upToCount: Int(min(remaining, 256 * 1_024))), !block.isEmpty else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    digest.update(data: block)
+                    remaining -= Int64(block.count)
+                }
+            }
+            return digest.finalize()
+        }
     }
 }

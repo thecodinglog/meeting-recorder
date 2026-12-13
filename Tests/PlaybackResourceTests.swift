@@ -83,6 +83,7 @@ struct PlaybackResourceTests {
             try file.write(from: buffer)
         }
         let first = try await RecordingWaveform.analyze(f.recording, duration: 5, cache: f.cache)
+        #expect(abs(first.silence.longSilenceSeconds - 3) < 0.03)
         let file = try #require(f.files().first)
         let stamp = try #require(RecordingSpace.File(file))
         let bytes = try Data(contentsOf: file)

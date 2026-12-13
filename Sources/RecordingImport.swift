@@ -124,7 +124,7 @@ enum RecordingImport {
         if let original {
             for input in inputs { try fm.copyItem(at: input, to: stage.appendingPathComponent(input.lastPathComponent)) }
             for name in [".tracks.json", RecordingBookmarks.fileName, RecordingRanges.fileName,
-                         MeetingMemo.fileName, ".meeting-project.json"] + MeetingDocuments.derivedNames {
+                         RecordingFavorite.fileName, MeetingMemo.fileName, ".meeting-project.json"] + MeetingDocuments.derivedNames {
                 let file = source.appendingPathComponent(name)
                 if fm.fileExists(atPath: file.path) { try fm.copyItem(at: file, to: stage.appendingPathComponent(name)) }
             }

@@ -90,8 +90,8 @@ final class RecordingRecoveryLease {
     private let descriptor: Int32
     init(directory: URL) throws {
         let path = directory.appendingPathComponent("lock").path
-        let existing = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        descriptor = existing >= 0 ? existing : open(path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        let existing = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        descriptor = existing >= 0 ? existing : open(path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var status = stat()
         guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
@@ -242,7 +242,8 @@ enum RecordingRecovery {
         let tracks = try await render(directory: directory, into: stage)
         try saveOffsets(tracks, in: stage)
         if !edited {
-            for name in [RecordingBookmarks.fileName, RecordingQuality.fileName, RecordingRanges.fileName, MeetingMemo.fileName] {
+            for name in [RecordingBookmarks.fileName, RecordingQuality.fileName, RecordingRanges.fileName,
+                         RecordingFavorite.fileName, MeetingMemo.fileName] {
                 let original = folder.appendingPathComponent(name)
                 if RecordingSpace.File(original) != nil {
                     try RecordingInfo.readMetadata(original).write(to: stage.appendingPathComponent(name), options: .withoutOverwriting)

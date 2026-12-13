@@ -5,7 +5,7 @@ import Testing
 
 struct ProcessBudgetTests {
     @Test func rejectsExcessiveMemoryAndSustainedCPU() throws {
-        var budget = ProcessBudget()
+        let budget = ProcessBudget()
         let now = mach_absolute_time()
         #expect(ProcessBudget.memoryLimit <= ProcessInfo.processInfo.physicalMemory / 4)
         #expect(ProcessBudget.memoryLimit <= 3 * 1024 * 1024 * 1024)

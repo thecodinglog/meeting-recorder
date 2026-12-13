@@ -3,6 +3,31 @@ import Testing
 @testable import MeetingRecorder
 
 struct TranscriptionDiagnosticsTests {
+    @Test func speechDetectionUsesOriginalTimeAndSkipsOnlySilence() throws {
+        let speech = try #require(VoiceActivity("""
+        Detected 2 speech segments:
+        Speech segment 0: start = 0.00, end = 563.00
+        Speech segment 1: start = 710.00, end = 829.00
+        """))
+        #expect(speech.ranges == [0..<5.63, 7.1..<8.29])
+        #expect(speech.overlaps(start: 5.62, end: 6))
+        #expect(!speech.overlaps(start: 5.63, end: 7.1))
+        #expect(speech.overlaps(start: 6.8, end: 7.2))
+        #expect(!speech.overlaps(start: 8.29, end: 10))
+        #expect(!speech.overlaps(start: 7.2, end: 7.2))
+        #expect(VoiceActivity("\nDetected 0 speech segments:\n\n")?.ranges.isEmpty == true)
+    }
+
+    @Test func failedSpeechDetectionCannotEraseATranscript() {
+        for text in ["", "Detected 1 speech segments:",
+                     "Detected 1 speech segments:\nSpeech segment 0: start = 10, end = 0",
+                     "Detected 1 speech segments:\nSpeech segment 0: start = 0, end = inf",
+                     "Detected 1 speech segments:\nSpeech segment 1: start = 1, end = 2",
+                     "Detected 2 speech segments:\nSpeech segment 0: start = 9, end = 11\nSpeech segment 1: start = 1, end = 4"] {
+            #expect(VoiceActivity(text) == nil)
+        }
+    }
+
     @Test func validWhisperResultsKeepTimesAndText() throws {
         let data = Data(#"{"transcription":[{"offsets":{"from":1250,"to":2800},"text":" 안녕하세요 "}]}"#.utf8)
         let result = try Transcriber.decodeWhisper(data, speaker: "나")

@@ -100,7 +100,7 @@ struct RecordingsView: View {
 
     var body: some View {
         NavigationSplitView {
-            RecordingSidebar(library: library, selection: $selection, query: $query)
+            RecordingSidebar(library: library, selection: $selection, query: $query, queue: recorder.transcriptionQueue)
                 .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 400)
         } detail: {
             ScrollView {
@@ -126,6 +126,10 @@ struct RecordingsView: View {
                                 .disabled(library.isBusy || recorder.hasPendingWork(in: selected.folder))
                             TranscriptPlaybackView(library: library, notes: notes, recording: selected, libraryQuery: query)
                                 .id(selected.id)
+                            if library.duration > 0 {
+                                MeetingStatisticsView(library: library, notes: notes, recording: selected)
+                                    .id(selected.id)
+                            }
                         }
                         MeetingWorkflowView(notes: notes, recorder: recorder, library: library, recording: selected)
                         Text("자르기 전 원본은 녹음 저장 위치의 ‘백업’ 폴더에 ZIP으로 30일 동안 보관됩니다.")

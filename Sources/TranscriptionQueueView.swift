@@ -171,7 +171,7 @@ struct TranscriptionQueueView: View {
                     Text(String(format: "처리 시간 %.1f초", elapsed))
                     if item.peakBytes > 0 {
                         Text(String(format: "외부 작업 최대 메모리 %.1f MiB", Double(item.peakBytes) / 1_048_576))
-                            .help("약 0.25초마다 측정한 개별 외부 프로세스의 최댓값입니다.")
+                            .help("실행한 프로그램과 그 하위 프로세스의 메모리를 합산한 표본 중 최댓값입니다.")
                     }
                 }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }

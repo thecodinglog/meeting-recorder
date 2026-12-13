@@ -45,8 +45,13 @@ enum HelpSnapshot {
                     settings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1])
                 try file.write(from: buffer)
             } catch { audioLog.error("미리보기 오디오 생성 실패: \(error.localizedDescription, privacy: .public)") }
-            try? "전사 · 신사업 주간 회의\n\n[00:00:05] 나: 다음 주 일정을 확인하겠습니다.\n"
-                .write(to: demoFolder.appendingPathComponent(Transcriber.transcriptName), atomically: true, encoding: .utf8)
+            let transcript = TranscriptDocument(title: demoFolder.lastPathComponent, segments: [
+                .init(start: 5, end: 19, speaker: "진행자", text: "다음 주 일정을 확인하겠습니다."),
+                .init(start: 20, end: 31, speaker: "담당자", text: "자료는 수요일까지 준비할게요."),
+                .init(start: 32, end: 52, speaker: "진행자", text: "금요일 회의에서 예산안을 검토하겠습니다.")
+            ])
+            _ = try? MeetingDocuments.saveTranscript(transcript, in: demoFolder)
+            if let item = try? RecordingStore.recording(in: demoFolder) { try? RecordingFavorite.set(true, for: item) }
             try? RecordingBookmarks.save([RecordingBookmark(time: 24.5, note: "일정 확정")], in: demoFolder)
             _ = try? RecordingRanges.updating(RecordingRange(name: "다음 주 일정", start: 20, end: 43),
                                              in: demoFolder, duration: 72)
@@ -59,6 +64,21 @@ enum HelpSnapshot {
             let idle = Recorder(baseFolder: demo)
             pages.append(("settings", AnyView(SettingsView(recorder: idle)), CGSize(width: 520, height: 680)))
             await idle.library.refresh()
+            if let selected = idle.library.selected {
+                idle.notes.load(selected)
+                idle.library.requestWaveform()
+                let stats = MeetingStatisticsView(library: idle.library, notes: idle.notes,
+                                                  recording: selected, expanded: true)
+                pages.append(("statistics", AnyView(stats.padding(20).frame(width: 660, height: 380)
+                    .background(Color(nsColor: .windowBackgroundColor))),
+                              CGSize(width: 660, height: 380)))
+            }
+            if ProcessInfo.processInfo.environment["MR_SNAPSHOT_PAGES"]?.split(separator: ",").contains("backups") == true {
+                let backups = RecordingBackups(folder: demo.appendingPathComponent("백업", isDirectory: true))
+                _ = try? await Task.detached(priority: .utility) { try backups.create(for: demoFolder) }.value
+                pages.append(("backups", AnyView(RecordingSpaceView(library: idle.library, backups: true)),
+                              CGSize(width: 630, height: 500)))
+            }
             idle.library.seek(to: 24.5)
             idle.library.trimStart = 8.5
             idle.library.trimEnd = 65
@@ -205,7 +225,8 @@ private struct StatusView: View {
     private let items = [
         Item(name: "whisper-cli", path: Transcriber.whisperPath, role: "음성 전사 실행"),
         Item(name: "전사 모델", path: Transcriber.modelPath, role: "음성 전사"),
-        Item(name: "무음 제거 모델(VAD)", path: Transcriber.vadModelPath, role: "헛말 줄이기, 없으면 생략"),
+        Item(name: "음성 감지 도구", path: Transcriber.vadPath, role: "음성 구간 확인"),
+        Item(name: "음성 감지 모델(VAD)", path: Transcriber.vadModelPath, role: "무음 구간의 잘못된 전사 줄이기"),
         Item(name: "가상환경 Python", path: Transcriber.pythonPath, role: "상대방 화자 구분"),
         Item(name: "화자 모델(ECAPA)", path: Transcriber.speakerModelPath, role: "상대방 화자 구분"),
         Item(name: "화자 구분 스크립트", path: Transcriber.diarizeScript, role: "상대방 화자 구분(앱 안에 포함)"),
@@ -350,7 +371,7 @@ enum HelpContent {
                 "목록 상단 **저장 공간**에서 녹음별 용량을 확인하세요. 공유용 축소본과 편집 전 ZIP 백업을 선택해 휴지통으로 옮길 수 있습니다.",
                 "적용 전 **전체만 자르기 / 시스템·마이크 함께 자르기**를 선택합니다. 함께 자르면 각 트랙의 시작 시간차도 반영합니다. 두 방식 모두 기존 전사·화자 정보·회의록·축소본은 원본 ZIP에 보관합니다. 개별 트랙을 유지해도 남긴 구간만 전사합니다.",
                 "원본 폴더를 **각 저장 위치/백업**에 ZIP으로 압축하고 무결성을 검사한 다음 편집본을 적용합니다. 재인코딩 없이 AAC 데이터를 유지해 자릅니다. 백업에 실패하면 원본을 바꾸지 않습니다.",
-                "백업은 생성 후 30일이 지나면 자동 삭제합니다. 앱 실행 시와 실행 중 6시간마다 정리하며, 앱을 종료한 동안 지난 백업은 다음 실행 때 정리합니다. 복원하려면 백업 폴더의 ZIP을 풀어 사용하세요.",
+                "**저장 공간 → 편집 전 ZIP 백업 → 복원**을 누르면 편집 전 원본이 새 녹음으로 추가됩니다. 편집본과 백업은 그대로 유지합니다. 백업은 생성 후 30일이 지나면 자동 삭제합니다.",
             ]),
             .text("**설정 → 저장 위치 → 폴더 변경**에서 새 녹음을 저장할 위치를 바꿉니다. 기본은 `~/Documents/회의녹음`입니다. 기존 녹음은 이전 위치에서 재생·편집할 수 있습니다. 백업은 각 위치에서 30일 후 정리합니다."),
             .text("외장 디스크나 네트워크 폴더는 녹음을 시작하기 전에 연결하세요. 먼저 이 Mac에 녹음하고 종료할 때 선택한 위치로 옮깁니다. 연결이 끊기면 녹음 목록에서 Mac에 보관한 원본을 열 수 있습니다."),
@@ -365,9 +386,12 @@ enum HelpContent {
             .text("패널의 **최근 전사 열기**, **최근 녹음 Finder에서 보기**, **저장 폴더 열기**로 바로 열 수 있습니다."),
             .text("**녹음 목록 · 재생과 편집**의 왼쪽 목록에서 문서 아이콘은 완성된 전사를, 폴더 아이콘은 해당 녹음의 저장 폴더를 엽니다. 전사가 없는 녹음에는 문서 아이콘이 표시되지 않습니다."),
             .text("녹음 이름·날짜나 전사·회의록 속 단어를 검색하세요. **전사·회의록에서 바로 듣기**에서 화자를 고르거나 문장을 누르면 3초 전부터 재생합니다. ⌘ 클릭으로 여러 녹음을, ⇧ 클릭으로 연속된 녹음을 고를 수 있습니다."),
+            .text("녹음 제목 옆 별표를 누르면 목록과 검색 결과 상단에 고정합니다. 전사와 회의록의 진행 단계는 녹음 제목 아래에 표시합니다."),
+            .text("**회의 통계**에서 2초 이상 조용한 구간의 합계와 비율을 확인하세요. 전사가 있으면 화자별 발언 시간과 비율도 표시합니다. 동시에 말한 구간은 각 화자의 발언 시간에 포함됩니다."),
             .text("**녹음 메모 · 태그**를 추가하면 녹음 목록과 프로젝트에서 검색할 수 있습니다. 녹음 메모와 태그는 녹음 폴더에 저장하며 AI에 보내지 않습니다."),
             .text("녹음 중 패널에서 **책갈피**를 누르거나 ⌥⌘B를 누르면 10초 전 위치가 저장됩니다. 녹음 목록의 **책갈피**에서 해당 위치로 이동하거나 메모를 수정하세요. 재생 중에는 현재 위치에 추가할 수 있습니다."),
             .text("녹음 전 메뉴에서 녹음 가능 시간을 확인하세요. **설정 → 녹음 이상 알림**은 무음, 장치 변경과 남은 시간 30분·10분·5분·2분 미만을 알립니다. **저전력 작업 모드**에서 녹음 중 새 작업과 배터리 사용 중 자동 전사를 보류할 수 있습니다. 앱 사용량은 **지금 측정**, 작업별 사용량은 **작업 큐**에서 확인하세요."),
+            .text("**지금 측정**은 앱 본체와 외부 작업의 합계를 함께 보여 줍니다. 합산 한도를 넘으면 사용량이 가장 큰 외부 작업을 중단합니다. 메모리가 부족하면 검색과 파형 분석을 보류하고 표시 중인 녹음의 재생과 녹음은 계속합니다."),
             .text("직접 고른 음성·영상 파일과 외부 녹음 폴더는 앱 저장 폴더로 가져와 녹음 목록에 표시합니다. 전사는 해당 녹음 폴더의 **전사.txt**에 저장하며, 화자를 확인한 뒤 **회의록 작성**으로 이어갈 수 있습니다. 선택한 원본은 유지합니다."),
         ]),
         HelpSection(id: "transcript", title: "음성 전사", icon: "text.bubble", blocks: [
@@ -391,7 +415,7 @@ enum HelpContent {
             .bullets([
                 "whisper-cli(whisper.cpp, Homebrew로 설치됨)",
                 "전사 모델: `~/models/ggml-large-v3-turbo.bin`",
-                "무음 제거 모델(VAD): `~/models/ggml-silero-v5.1.2.bin`. 말소리만 넘겨서 무음 구간의 '감사합니다' 같은 헛말을 줄입니다.",
+                "음성 감지 도구와 모델(`~/models/ggml-silero-v5.1.2.bin`)이 있으면 무음으로만 된 구간은 건너뛰고 말소리와 겹친 발화만 남깁니다.",
             ]),
             .heading("만드는 방식"),
             .bullets([

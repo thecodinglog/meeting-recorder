@@ -229,9 +229,20 @@ struct AudioBackpressureTests {
         #expect(RecordingRecovery.isPending(in: folder))
     }
 
-    /// MR_AUDIO_PROBE=burst 또는 realtime. 모델 실행은 MR_AUDIO_PROBE=whisper로 따로 선택한다.
+    /// MR_AUDIO_PROBE=hour는 1시간 분량을 20배속으로 입력하고 임시 공간을 약 1.1GB 쓴다.
+    /// realtime은 30초, sustained는 2분 동안 실제 속도로 입력한다. whisper만 로컬 모델을 실행한다.
     @Test func syntheticResourceProbe() async throws {
         guard let mode = ProcessInfo.processInfo.environment["MR_AUDIO_PROBE"] else { return }
+        let seconds: Int
+        let speed: Int
+        switch mode {
+        case "hour": (seconds, speed) = (3600, 20)
+        case "sustained": (seconds, speed) = (120, 1)
+        case "realtime": (seconds, speed) = (30, 1)
+        case "burst": (seconds, speed) = (30, 0)
+        case "whisper": (seconds, speed) = (6, 0)
+        default: throw RecordingError.invalid("지원하지 않는 MR_AUDIO_PROBE 값입니다.")
+        }
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -246,11 +257,14 @@ struct AudioBackpressureTests {
         let sink = AudioSink(folder: folder)
         let mic = try tone(seconds: 0.01)
         let system = try tone(channels: 2, seconds: 0.01)
-        let count = mode == "whisper" ? 600 : 3000
+        let count = seconds * 100
+        let inputs = speed > 0 ? [true, false] : [true]
         let start = usage()
         let clock = ContinuousClock.now
+        var previous = try #require(ResourceSample.read())
+        var maxCPU = 0.0
         for i in 0..<count {
-            for isMic in (mode == "realtime" ? [true, false] : [true]) {
+            for isMic in inputs {
                 var sample: CMSampleBuffer?
                 var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000),
                     presentationTimeStamp: CMTime(value: 10000 + Int64(i), timescale: 100), decodeTimeStamp: .invalid)
@@ -259,19 +273,46 @@ struct AudioBackpressureTests {
                 guard status == noErr, let sample else { throw RecordingError.invalid("합성 입력 생성 실패") }
                 sink.queue.sync { sink.append(sample, microphone: isMic) }
             }
-            if mode == "realtime" { try await Task.sleep(until: clock.advanced(by: .milliseconds(10 * (i + 1))), clock: .continuous) }
+            if speed > 0, (i + 1).isMultiple(of: speed) {
+                try await Task.sleep(until: clock.advanced(by: .milliseconds(10 * ((i + 1) / speed))), clock: .continuous)
+                if (i + 1).isMultiple(of: 500 * speed) {
+                    try sink.checkInputFailure()
+                    let sample = try #require(ResourceSample.read())
+                    maxCPU = max(maxCPU, sample.percentage(since: previous))
+                    previous = sample
+                    if (i + 1).isMultiple(of: 3000 * speed) {
+                        print("AUDIO_SAMPLE audioSeconds=\((i+1)/100) memoryMiB=\(Double(sample.memory)/1_048_576)")
+                    }
+                }
+            }
         }
         let captured = usage()
+        let elapsed = clock.duration(to: .now)
         let result = await sink.finish()
         #expect(result.errors.isEmpty)
-        #expect(result.tracks.count == (mode == "realtime" ? 2 : 1))
+        #expect(result.tracks.count == inputs.count)
+        let quality = sink.qualityReport(withMicrophone: true)
+        #expect(quality.interruptions == 0)
+        for track in result.tracks {
+            let length = try await RecordingStore.duration(track.url)
+            #expect(abs(length - Double(seconds)) < 0.1)
+            print("AUDIO_TRACK name=\(track.url.lastPathComponent) seconds=\(length)")
+        }
+        let directory = folder.appendingPathComponent(RecordingJournal.directoryName)
+        for (name, channels) in RecordingJournal.names where inputs.contains(channels == 1) {
+            let pcm = directory.appendingPathComponent(name + ".pcm")
+            let bytes = try pcm.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            #expect(bytes == count * (20 + 480 * channels * 2))
+        }
         let mix = folder.appendingPathComponent("전체.m4a")
         if result.tracks.count == 1 { try fm.copyItem(at: result.tracks[0].url, to: mix) }
         else { try await Mixer.mix(result.tracks, to: mix) }
         let length = try await RecordingStore.duration(mix)
         #expect(abs(length - Double(count) / 100) < 0.1)
         try sink.completeRecovery(tracks: result.tracks)
+        #expect(!RecordingRecovery.isPending(in: folder))
         let end = usage()
+        print("AUDIO_CAPTURE elapsed=\(elapsed) maxWindowCPU=\(maxCPU) interruptions=\(quality.interruptions)")
         print("AUDIO_PROBE mode=\(mode) duration=\(length) captureCPUSeconds=\(captured.cpu-start.cpu) saveCPUSeconds=\(end.cpu-captured.cpu) peakRSSMiB=\(end.rss)")
         if mode == "whisper" {
             let childStart = usage(RUSAGE_CHILDREN)

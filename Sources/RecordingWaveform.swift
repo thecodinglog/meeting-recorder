@@ -6,6 +6,12 @@ struct PlaybackSilence: Sendable {
     private(set) var ranges: [Range<Double>] = []
     private var start: Double?
     private var end = 0.0
+    private static let margin = 0.25
+
+    // 건너뛰기용 구간의 앞뒤에 남겨 둔 소리까지 포함해서 무음 길이를 계산한다.
+    var longSilenceSeconds: Double {
+        ranges.reduce(0.0) { $0 + ($1.upperBound - $1.lowerBound) + Self.margin * 2 }
+    }
 
     init(ranges: [Range<Double>] = []) {
         self.ranges = ranges
@@ -20,7 +26,7 @@ struct PlaybackSilence: Sendable {
 
     mutating func close() {
         if let start, end - start >= 2, ranges.count < Self.rangeLimit {
-            ranges.append((start + 0.25)..<(end - 0.25))
+            ranges.append((start + Self.margin)..<(end - Self.margin))
         }
         start = nil
     }

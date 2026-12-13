@@ -3,7 +3,10 @@ import Combine
 
 @MainActor
 final class MeetingNotesModel: ObservableObject {
-    @Published private(set) var document: TranscriptDocument?
+    @Published private(set) var document: TranscriptDocument? {
+        didSet { transcriptRevision = UUID() }
+    }
+    private(set) var transcriptRevision = UUID()
     private(set) var samples: [String: Transcriber.Segment] = [:]
     @Published private(set) var folder: URL?
     @Published var profiles: [SpeakerProfile] = [] {

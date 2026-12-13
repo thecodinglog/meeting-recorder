@@ -7,6 +7,9 @@ struct RecordingSidebar: View {
     @ObservedObject var library: RecordingLibrary
     @Binding var selection: Set<URL>
     @Binding var query: String
+    private let queue: TranscriptionQueue?
+    @StateObject private var overview: RecordingQueueOverview
+    @State private var ordering = RecordingFavorite.Ordering()
     @State private var index = RecordingSearchIndex()
     @State private var hits: [RecordingSearchHit] = []
     @State private var finished: SearchRequest?
@@ -15,22 +18,32 @@ struct RecordingSidebar: View {
     @State private var confirmRemoval = false
     @State private var removalError: String?
 
+    init(library: RecordingLibrary, selection: Binding<Set<URL>>, query: Binding<String>,
+         queue: TranscriptionQueue? = nil) {
+        self.library = library
+        _selection = selection
+        _query = query
+        self.queue = queue
+        _overview = StateObject(wrappedValue: RecordingQueueOverview(queue: queue))
+    }
+
     private struct SearchRequest: Equatable {
         let text: String
         let revision: UUID
+        let paused: Bool
     }
 
     private var request: SearchRequest {
         SearchRequest(text: query.trimmingCharacters(in: .whitespacesAndNewlines),
-                      revision: library.documentRevision)
+                      revision: library.documentRevision, paused: library.underMemoryPressure)
     }
 
     private var visibleRows: [RecordingSearchHit] {
-        if !request.text.isEmpty, finished != nil { return hits }
-        return library.items.map { RecordingSearchHit(recording: $0, source: "") }
+        if !request.text.isEmpty, request.paused { return ordering.rows([], matching: nil) }
+        return ordering.rows(library.items, matching: !request.text.isEmpty && finished != nil ? hits : nil)
     }
 
-    private var searching: Bool { !request.text.isEmpty && finished != request }
+    private var searching: Bool { !request.text.isEmpty && (request.paused || finished != request) }
 
     private func requestRemoval(_ ids: Set<URL>) {
         let targets = library.items.filter { ids.contains($0.id) }
@@ -71,6 +84,9 @@ struct RecordingSidebar: View {
                 row(hit.recording, source: hit.source)
             }
             .contextMenu(forSelectionType: URL.self) { ids in
+                if ids.count == 1, let item = library.items.first(where: { ids.contains($0.id) }) {
+                    favoriteButton(item)
+                }
                 if !ids.isEmpty {
                     Button("휴지통으로 이동", systemImage: "trash", role: .destructive) { requestRemoval(ids) }
                 }
@@ -79,7 +95,10 @@ struct RecordingSidebar: View {
             .disabled(library.isBusy || searching)
             .overlay {
                 if !request.text.isEmpty {
-                    if finished != request {
+                    if request.paused {
+                        Text("메모리가 부족해 검색을 잠시 멈췄습니다. 여유가 생기면 다시 검색합니다.")
+                            .font(.callout).foregroundStyle(.secondary).padding()
+                    } else if finished != request {
                         ProgressView().controlSize(.small).accessibilityLabel("녹음 검색 중")
                     } else if hits.isEmpty {
                         Text(searchError ?? "검색 결과가 없습니다.").font(.callout).foregroundStyle(.secondary)
@@ -120,9 +139,14 @@ struct RecordingSidebar: View {
             query = ""
             selection = [folder]
         }
-        .task(id: request) {
-            let current = request
+        .task(id: request) { [current = request] in
             searchError = nil
+            if current.paused {
+                hits = []
+                finished = current.text.isEmpty ? nil : current
+                await index.releaseMemory()
+                return
+            }
             if current.text.isEmpty {
                 hits = []
                 finished = nil
@@ -131,12 +155,19 @@ struct RecordingSidebar: View {
             }
             do {
                 try await Task.sleep(for: .milliseconds(180))
-                let matches = try await index.search(current.text, in: library.items, revision: current.revision)
+                guard current == request else { return }
+                var changes: RecordingSearchIndex.Changes?
+                if let since = finished?.revision, let folders = library.documentChanges(since: since) {
+                    changes = .init(since: since, folders: folders)
+                }
+                let matches = try await index.search(current.text, in: library.items, revision: current.revision,
+                                                     changes: changes)
                 try Task.checkCancellation()
+                guard current == request else { return }
                 hits = matches
                 selection.formIntersection(matches.map(\.recording.id))
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, current == request else { return }
                 hits = []
                 selection = []
                 searchError = error.localizedDescription
@@ -147,9 +178,25 @@ struct RecordingSidebar: View {
 
     private func row(_ item: SavedRecording, source: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(item.title).font(.headline).lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: item.title).font(.headline).lineLimit(2)
+                Spacer(minLength: 0)
+                favoriteButton(item)
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                    .foregroundStyle(item.favorite ? Color.orange : Color.secondary)
+            }
             if !source.isEmpty {
                 Text(source).font(.caption).foregroundStyle(.secondary)
+            }
+            if let job = overview.folders[item.folder]?.transcript, let queue {
+                RecordingJobLabel(job: job, queue: queue)
+            } else if item.transcriptOutdated {
+                Label("다시 전사 필요", systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary)
+            } else if library.transcriptByFolder[item.folder] != nil {
+                Label("전사 완료", systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
+            }
+            if let job = overview.folders[item.folder]?.minutes, let queue {
+                RecordingJobLabel(job: job, queue: queue)
             }
             HStack(spacing: 6) {
                 Text(item.createdAt.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: "ko_KR"))))
@@ -166,6 +213,16 @@ struct RecordingSidebar: View {
             }
         }
         .padding(.vertical, 6).tag(item.id)
+    }
+
+    private func favoriteButton(_ item: SavedRecording) -> some View {
+        let title = item.favorite ? "즐겨찾기 해제" : "즐겨찾기 추가 · 상단 고정"
+        return Button(title, systemImage: item.favorite ? "star.fill" : "star") {
+            library.setFavorite(item, enabled: !item.favorite)
+        }
+        .disabled(library.isBusy || library.isLoading || overview.folders[item.folder]?.pending == true ||
+                  queue?.comparisonFolders.contains(item.folder) == true)
+        .help(title).accessibilityLabel("\(item.title) \(title)")
     }
 
     private func documentButton(_ url: URL, icon: String, title: String, for item: SavedRecording) -> some View {
