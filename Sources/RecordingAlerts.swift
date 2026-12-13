@@ -132,7 +132,7 @@ final class RecordingAlertMonitor: ObservableObject {
         updateSilenceMessage()
     }
 
-    private func resetSilence() {
+    func resetSilence() {
         _ = state.observe(now: ProcessInfo.processInfo.systemUptime, system: 1, microphone: 1, micEnabled: false)
         silenceMessage = nil
     }

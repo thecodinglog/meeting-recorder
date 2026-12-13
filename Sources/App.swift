@@ -18,7 +18,9 @@ struct MeetingRecorderApp: App {
                 .environment(\.dismissMenuBarPanel, menuBarPanel.dismiss)
                 .background(MenuBarPanelSizer(controller: menuBarPanel))
         } label: {
-            if recorder.isRecording {
+            if recorder.isPaused {
+                Image(systemName: "pause.circle.fill").accessibilityLabel("녹음 일시정지")
+            } else if recorder.isRecording {
                 RecordingStatusLabel(meter: recorder.menuBarMeter, microphone: recorder.microphoneIncluded)
             } else if recorder.isSaving {
                 Image(systemName: "hourglass")
@@ -359,6 +361,18 @@ struct PanelView: View {
             .reveal(revealed, index: 2)
 
             if recorder.isRecording {
+                Button { recorder.togglePause() } label: {
+                    Label(recorder.isPaused ? "녹음 재개" : "일시정지",
+                          systemImage: recorder.isPaused ? "play.fill" : "pause.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut("p")
+                .controlSize(.large)
+            }
+            if recorder.isPaused {
+                Text("일시정지 중에는 회의 소리와 마이크 소리를 저장하지 않습니다.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if recorder.isRecording {
                 MeterReader(meter: recorder.meter, live: revealed) { _, system, mic in
                     LevelCard(system: system, microphone: mic, microphoneIncluded: Binding(
                         get: { recorder.microphoneIncluded }, set: recorder.setMicrophoneIncluded),
@@ -371,7 +385,9 @@ struct PanelView: View {
 
             RecordingPlayerCard(library: recorder.library, recorder: recorder, compact: true)
 
-            if let reason = recorder.transcriptionQueue.waitingReason {
+            if recorder.transcriptionQueue.isComparing {
+                NoteCard(tint: Theme.blue, progress: true, text: "회의록 비교 중…")
+            } else if let reason = recorder.transcriptionQueue.waitingReason {
                 NoteCard(tint: Theme.blue, systemImage: "pause.circle", text: reason)
             } else if recorder.isTranscribing {
                 NoteCard(tint: Theme.blue, progress: true,
@@ -485,9 +501,11 @@ struct PanelView: View {
     }
 
     private var subtitle: String {
+        if recorder.isPaused { return "녹음 일시정지 중" }
         if recorder.isStarting { return "녹음을 준비하고 있어요" }
         if recorder.isRecording { return "회의를 담고 있어요" }
         if recorder.isSaving { return "녹음을 저장하고 있어요" }
+        if recorder.transcriptionQueue.isComparing { return "회의록 비교 중" }
         if let reason = recorder.transcriptionQueue.waitingReason { return reason }
         if recorder.isTranscribing { return "\(recorder.transcriptionQueue.current?.request.kind.title ?? "작업") 중" }
         if let app = watcher.activeApp { return "\(app) 회의 중이에요" }
@@ -518,11 +536,11 @@ struct StatusChip: View {
     var body: some View {
         HStack(spacing: 5) {
             Circle()
-                .fill(recorder.isRecording ? Theme.red : Color.secondary.opacity(0.45))
+                .fill(recorder.isPaused ? Theme.amber : recorder.isRecording ? Theme.red : Color.secondary.opacity(0.45))
                 .frame(width: 6, height: 6)
-                .scaleEffect(recorder.isRecording && breathing ? 0.7 : 1)
-                .opacity(recorder.isRecording && breathing ? 0.4 : 1)
-                .animation(recorder.isRecording ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default, value: breathing)
+                .scaleEffect(recorder.isRecording && !recorder.isPaused && breathing ? 0.7 : 1)
+                .opacity(recorder.isRecording && !recorder.isPaused && breathing ? 0.4 : 1)
+                .animation(recorder.isRecording && !recorder.isPaused ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default, value: breathing)
             MeterReader(meter: recorder.meter, live: live) { elapsed, _, _ in
                 let label = chipText(elapsed: elapsed)
                 Text(label)

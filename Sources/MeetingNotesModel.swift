@@ -18,6 +18,7 @@ final class MeetingNotesModel: ObservableObject {
     }
     @Published var extraRequest = ""
     @Published var includeBookmarks = false
+    @Published var privacy = MeetingPrivacy()
     @Published private(set) var templates: MeetingTemplates
     @Published var templateID: String {
         didSet { preferences.set(templateID, forKey: "minutes.templateID") }
@@ -72,9 +73,9 @@ final class MeetingNotesModel: ObservableObject {
         return currentFingerprint == savedMinutesFingerprint
     }
 
-    func load(_ recording: SavedRecording?) {
-        if recording?.folder != folder || recording?.transcriptOutdated != true { try? persistProfileChanges() }
-        if folder != recording?.folder { extraRequest = ""; includeBookmarks = false }
+    func load(_ recording: SavedRecording?, persistChanges: Bool = true) {
+        if persistChanges, recording?.folder != folder || recording?.transcriptOutdated != true { try? persistProfileChanges() }
+        if folder != recording?.folder { extraRequest = ""; includeBookmarks = false; privacy.enabled = true }
         folder = recording?.folder
         document = nil; profiles = []; minutesURL = nil; error = nil; message = nil
         samples = [:]
@@ -134,6 +135,8 @@ struct MeetingMinutesRequest {
     let provider: MeetingLLMProvider
     let model: String
     let extraRequest: String
+    var review: MeetingReview? = nil
+    var requiresReview: Bool { review != nil }
 
     typealias Generator = (TranscriptDocument, [SpeakerProfile], MeetingLLMProvider, String, String,
                            @escaping @Sendable (String) async -> Void) async throws -> String
@@ -146,7 +149,17 @@ struct MeetingMinutesRequest {
         let document = try MeetingDocuments.load(in: folder, title: title)
         guard !document.segments.isEmpty else { throw RecordingError.invalid("전사에 발화가 없습니다.") }
         let profiles = MeetingDocuments.profiles(for: document, in: folder)
-        let text = try await generator(document, profiles, provider, model, extraRequest, progress)
+        let text: String
+        if let review {
+            let original = MeetingPayload(document: document, profiles: profiles, request: extraRequest)
+            let redactor = try MeetingRedactor(review.rules, profiles: profiles)
+            let payload = try review.validated(original, using: redactor)
+            try Task.checkCancellation()
+            text = try await MeetingLLM.generate(payload: payload, redactor: redactor, provider: provider,
+                                                 model: model, progress: progress)
+        } else {
+            text = try await generator(document, profiles, provider, model, extraRequest, progress)
+        }
         try Task.checkCancellation()
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RecordingError.invalid("AI가 빈 회의록을 반환했습니다.")

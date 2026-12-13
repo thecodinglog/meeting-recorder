@@ -3,12 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-swift build -c release
+swift build --jobs 2 -c release
 
 APP="build/MeetingRecorder.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$(swift build -c release --show-bin-path)/MeetingRecorder" "$APP/Contents/MacOS/"
+cp "$(swift build --jobs 2 -c release --show-bin-path)/MeetingRecorder" "$APP/Contents/MacOS/"
 cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 cp diarize/diarize.py "$APP/Contents/Resources/"

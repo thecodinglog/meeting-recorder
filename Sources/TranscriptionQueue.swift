@@ -29,7 +29,7 @@ final class TranscriptionQueue: ObservableObject {
 
         init(source: URL, track: TranscriptionTrack = .full, speakerEngine: SpeakerEngine = .ecapa, maxSpeakers: Int? = nil,
              libraryFolder: URL? = nil, managedFolders: [URL] = [], minutes: MeetingMinutesRequest? = nil,
-             automatic: Bool = false) {
+             automatic: Bool = false, restoredFolder: Bool? = nil) {
             self.minutes = minutes
             self.automatic = automatic
             let normalized = source.resolvingSymlinksInPath().standardizedFileURL
@@ -40,7 +40,7 @@ final class TranscriptionQueue: ObservableObject {
             } else {
                 self.source = normalized
             }
-            isFolder = (try? self.source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            isFolder = restoredFolder ?? ((try? self.source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
             self.track = isFolder ? track : .full
             self.speakerEngine = speakerEngine
             self.maxSpeakers = maxSpeakers
@@ -78,7 +78,7 @@ final class TranscriptionQueue: ObservableObject {
     }
 
     struct Item: Identifiable {
-        let id = UUID()
+        var id = UUID()
         let request: Request
         var status: Status = .waiting
         var output: URL?
@@ -89,8 +89,15 @@ final class TranscriptionQueue: ObservableObject {
         fileprivate var requestedManually = false
         fileprivate var dependency: UUID?
         fileprivate var retryBeforeMinutes: Request?
+        fileprivate var destination: URL?
 
         var source: URL { request.source }
+
+        fileprivate var entry: QueueEntry {
+            QueueEntry(id: id, source: source, minutes: request.kind == .minutes, isFolder: request.isFolder,
+                       destination: destination, library: request.libraryFolder, track: request.track,
+                       engine: request.speakerEngine.rawValue, maxSpeakers: request.maxSpeakers)
+        }
     }
 
     @Published private(set) var items: [Item] = []
@@ -101,6 +108,20 @@ final class TranscriptionQueue: ObservableObject {
     var onHold: (() -> Void)?
     private let process: ((Request) async throws -> URL)?
     private var currentTask: Task<URL, Error>?
+    private var cancelledID: UUID?
+    private var journal: QueueJournal?
+    private var journalDirectory: URL?
+    private var restoring = false
+    private var checkStartupMemory = false
+    private var memoryRetry: Task<Void, Never>?
+    var limitedStartupMemory: () -> Bool = ResourceMonitor.limitedStartupMemory
+    @Published private(set) var reviews: [QueueEntry] = []
+    @Published private(set) var restoreMessage: String?
+    @Published private(set) var persistenceError: String?
+    @Published private(set) var preparingForQuit = false
+    @Published private(set) var isComparing = false
+    var cancelComparison: (() -> Void)?
+    var acceptsWork: Bool { !preparingForQuit && !restoring && (journalDirectory == nil || journal != nil) }
     @Published private(set) var progress = ""
     private var worker: Task<Void, Never>?
     private var savingRecording = false
@@ -129,8 +150,109 @@ final class TranscriptionQueue: ObservableObject {
         self.process = process
     }
 
+    /// 복구가 끝난 뒤에만 저장 큐를 연결한다. 점검용 실행과 테스트는 연결하지 않는다.
+    func restorePending(in roots: [URL], directory: URL = QueueJournal.defaultDirectory) async {
+        guard !restoring, !isProcessing, journal == nil, items.isEmpty else { return }
+        restoring = true
+        journalDirectory = directory
+        do {
+            let (store, jobs, review) = try await Task.detached(priority: .utility) {
+                let store = try QueueJournal(directory: directory)
+                let entries = try store.read(in: roots)
+                let jobs = try entries.filter { !$0.minutes }.map { entry -> Item in
+                    guard let engine = entry.engine.flatMap(SpeakerEngine.init(rawValue:)), let track = entry.track else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    let request = Request(source: entry.resumeURL, track: track, speakerEngine: engine,
+                                          maxSpeakers: entry.maxSpeakers,
+                                          libraryFolder: entry.destination == nil ? entry.library : nil,
+                                          managedFolders: roots, automatic: true,
+                                          restoredFolder: entry.destination != nil || entry.isFolder)
+                    return Item(id: entry.id, request: request, destination: entry.destination)
+                }
+                return (store, jobs, entries.filter(\.minutes))
+            }.value
+            journal = store
+            items = jobs
+            checkStartupMemory = !jobs.isEmpty
+            reviews = review
+            if !jobs.isEmpty || !review.isEmpty {
+                restoreMessage = [
+                    jobs.isEmpty ? nil : "중단된 전사 \(jobs.count)건을 복원했습니다.",
+                    review.isEmpty ? nil : "작업 큐에서 회의록 \(review.count)건을 다시 검토하세요."
+                ].compactMap { $0 }.joined(separator: "\n")
+            }
+            restoring = false
+            persist()
+            schedule()
+        } catch {
+            restoring = false
+            persistenceError = "작업 큐를 열지 못했습니다. \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    private func persist() -> Bool {
+        guard let journal else { return journalDirectory == nil || (pendingCount == 0 && reviews.isEmpty) }
+        do {
+            let jobs = items.compactMap { item -> QueueEntry? in
+                guard item.status.isPending, item.id != cancelledID,
+                      cancelledID == nil || item.dependency != cancelledID else { return nil }
+                return item.entry
+            }
+            try journal.save(jobs + reviews)
+            if persistenceError != nil { persistenceError = nil }
+            return true
+        } catch {
+            persistenceError = "작업 큐를 저장하지 못했습니다. \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func retryPersistence(in roots: [URL]) async {
+        guard let directory = journalDirectory else { return }
+        if journal == nil { await restorePending(in: roots, directory: directory) }
+        else if persist() { schedule() }
+    }
+
+    func removeReview(_ id: UUID) {
+        reviews.removeAll { $0.id == id }
+        persist()
+    }
+
+    /// 진행 중인 작업까지 저장하고 중단한다. 중단 중 완료된 작업은 다음 실행에서 걸러낸다.
+    @discardableResult
+    func prepareForQuit() -> Bool {
+        guard !preparingForQuit else { return true }
+        guard persist() else { return false }
+        preparingForQuit = true
+        memoryRetry?.cancel()
+        memoryRetry = nil
+        if isComparing { cancelComparison?() }
+        currentTask?.cancel()
+        return true
+    }
+
+    func beginComparison() -> Bool {
+        guard acceptsWork, !isProcessing, pendingCount == 0, !savingRecording, !memoryPressure, !holdRecording,
+              persistenceError == nil else { return false }
+        isComparing = true
+        isProcessing = true
+        return true
+    }
+
+    func endComparison() {
+        guard isComparing else { return }
+        isComparing = false
+        cancelComparison = nil
+        isProcessing = false
+        if pendingCount == 0 || preparingForQuit { onDrain?() }
+        else { schedule() }
+    }
+
     @discardableResult
     func enqueue(_ requests: [Request]) -> Int {
+        guard acceptsWork else { return 0 }
         var pending: [Key: UUID] = [:]
         for item in items where item.status.isPending {
             pending[Key(path: item.source.path, kind: item.request.kind)] = item.id
@@ -146,7 +268,12 @@ final class TranscriptionQueue: ObservableObject {
             additions.append(item)
             pending[key] = item.id
         }
-        if !additions.isEmpty { items.append(contentsOf: additions) }
+        if !additions.isEmpty {
+            let approved = Set(additions.filter { $0.request.kind == .minutes }.map(\.source))
+            if !approved.isEmpty { reviews.removeAll { approved.contains($0.source) } }
+            items.append(contentsOf: additions)
+            persist()
+        }
         schedule()
         return additions.count
     }
@@ -155,6 +282,7 @@ final class TranscriptionQueue: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == id && $0.status == .waiting }) else { return }
         let removed = items.remove(at: index)
         resolveDependents(of: removed, failure: "선행 전사를 취소했습니다.")
+        persist()
         schedule()
         if worker == nil, pendingCount == 0 { onDrain?() }
     }
@@ -182,6 +310,7 @@ final class TranscriptionQueue: ObservableObject {
         item.peakBytes = 0
         item.requestedManually = true
         items.append(item)
+        persist()
         schedule()
     }
 
@@ -193,16 +322,21 @@ final class TranscriptionQueue: ObservableObject {
         let path = folder.standardizedFileURL.path
         func belongs(_ url: URL) -> Bool { url.path == path || url.path.hasPrefix(path + "/") }
         items.removeAll { !$0.status.isPending && (belongs($0.source) || $0.output.map(belongs) == true) }
+        reviews.removeAll { belongs($0.source) }
+        persist()
     }
 
     func removeAllWaiting() {
         items.removeAll { $0.status == .waiting }
+        persist()
         schedule()
         if worker == nil, pendingCount == 0 { onDrain?() }
     }
 
     func cancelCurrent(_ id: UUID) {
         guard current?.id == id else { return }
+        cancelledID = id
+        persist()
         currentTask?.cancel()
     }
 
@@ -241,14 +375,33 @@ final class TranscriptionQueue: ObservableObject {
         if memoryPressure { return .memory }
         if holdRecording { return .recording }
         if deferAutomatic && item.request.automatic && !item.requestedManually { return .battery }
+        if checkStartupMemory {
+            if limitedStartupMemory() { return .memory }
+            checkStartupMemory = false
+        }
         return nil
     }
 
     private func schedule() {
-        guard worker == nil else { return }
+        guard worker == nil, !isComparing, !preparingForQuit, persistenceError == nil else { return }
         let next = items.first(where: { $0.status == .waiting })
         let newHold = next.flatMap { reason(for: $0) }
         if hold != newHold { hold = newHold }
+        // 시작 전부터 메모리가 부족했다면 정상 복귀 이벤트가 오지 않을 수 있다.
+        // 복원할 작업이 이 조건에만 막힌 동안에 한해 여유 공간을 다시 확인한다.
+        if newHold == .memory, checkStartupMemory, !memoryPressure {
+            if memoryRetry == nil {
+                memoryRetry = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                    self?.memoryRetry = nil
+                    self?.schedule()
+                }
+            }
+        } else {
+            memoryRetry?.cancel()
+            memoryRetry = nil
+        }
+        if next == nil { checkStartupMemory = false }
         guard next != nil else { return }
         guard newHold == nil else { onHold?(); return }
         isProcessing = true
@@ -258,12 +411,18 @@ final class TranscriptionQueue: ObservableObject {
     private func protectFolder(_ folder: URL) throws {
         guard canReadFolder?(folder) != false else { throw RecordingError.invalid("이 녹음의 저장이나 편집이 끝난 뒤 다시 시도하세요.") }
         processingFolder = folder
+        if journal != nil, let index = items.firstIndex(where: { $0.status == .transcribing }),
+           items[index].destination != folder {
+            items[index].destination = folder
+            guard persist() else { throw RecordingError.invalid(persistenceError ?? "작업 큐 저장 실패") }
+        }
     }
 
     private func updateProgress(_ value: String) { progress = value }
 
     private func drain() async {
-        while let index = items.firstIndex(where: { $0.status == .waiting }), reason(for: items[index]) == nil {
+        while !preparingForQuit, persistenceError == nil,
+              let index = items.firstIndex(where: { $0.status == .waiting }), reason(for: items[index]) == nil {
             let id = items[index].id
             let request = items[index].request
             let tracker = ResourceUsageTracker()
@@ -272,12 +431,15 @@ final class TranscriptionQueue: ObservableObject {
             do {
                 let task = Task(priority: .utility) { [self, process] in
                     try await ResourceUsageTracker.$current.withValue(tracker) {
-                        if let process { return try await process(request) }
-                        return try await request.run(protectFolder: { folder in
-                            try await self.protectFolder(folder)
-                        }, progress: { value in
-                            await self.updateProgress(value)
-                        })
+                        try await QueueReceipt.$current.withValue(journal == nil ? nil : id) {
+                            try Task.checkCancellation()
+                            if let process { return try await process(request) }
+                            return try await request.run(protectFolder: { folder in
+                                try await self.protectFolder(folder)
+                            }, progress: { value in
+                                await self.updateProgress(value)
+                            })
+                        }
                     }
                 }
                 currentTask = task
@@ -288,7 +450,10 @@ final class TranscriptionQueue: ObservableObject {
                     items[index].status = .completed
                 }
             } catch {
-                if let index = items.firstIndex(where: { $0.id == id }) {
+                if preparingForQuit || persistenceError != nil, id != cancelledID,
+                   let position = items.firstIndex(where: { $0.id == id }) {
+                    items[position].status = .waiting
+                } else if let index = items.firstIndex(where: { $0.id == id }) {
                     let cancelled = request.kind == .minutes ? "회의록 작성을 취소했습니다." : "음성 전사를 취소했습니다."
                     items[index].error = error is CancellationError ? cancelled : error.localizedDescription
                     items[index].diagnostics = (error as? TranscriptionDiagnostics.Failure)?.diagnostics
@@ -296,20 +461,22 @@ final class TranscriptionQueue: ObservableObject {
                 }
             }
             currentTask = nil
+            cancelledID = nil
             if let position = items.firstIndex(where: { $0.id == id }) {
                 items[position].elapsed = ProcessInfo.processInfo.systemUptime - start
                 items[position].peakBytes = tracker.peakBytes
             }
             if processingFolder != nil { processingFolder = nil }
             if !progress.isEmpty { progress = "" }
-            if let item = items.first(where: { $0.id == id }) {
+            if let item = items.first(where: { $0.id == id }), item.status != .waiting {
                 resolveDependents(of: item, failure: item.status == .failed ? "선행 전사에 실패해 회의록을 작성하지 못했습니다." : nil)
+                persist()
                 await onFinish?(item)
             }
         }
         worker = nil
         isProcessing = false
-        if pendingCount == 0 { onDrain?() }
+        if pendingCount == 0 || preparingForQuit { onDrain?() }
         else { schedule() }
     }
 }

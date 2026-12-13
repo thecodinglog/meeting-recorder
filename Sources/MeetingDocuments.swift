@@ -19,6 +19,8 @@ struct TranscriptDocument: Codable {
     var speakerEngine: String? = nil
     var microphoneSeparation: Bool? = nil
     var track: TranscriptionTrack? = nil
+    // 외부에서 전사.txt만 수정한 경우 기존 화자 정보를 한 번 연결한다.
+    var priorSpeakerFingerprint: String? = nil
 
     /// 짧은 추임새보다 길게 말한 구간을 들려주되 최대 8초까지만 재생한다.
     var samples: [String: Transcriber.Segment] {
@@ -59,7 +61,7 @@ struct TranscriptDocument: Codable {
     }
 
     static func parse(_ text: String, title: String) throws -> Self {
-        let expression = try NSRegularExpression(pattern: #"^\[(\d+):(\d{2}):(\d{2})\]\s+([^:]+):\s*(.*)$"#)
+        let expression = try NSRegularExpression(pattern: #"^\[([0-9]{1,6}):([0-5][0-9]):([0-5][0-9])\]\s+([^:]+):\s*(.*)$"#)
         var segments: [Transcriber.Segment] = []
         for line in text.components(separatedBy: .newlines) {
             let range = NSRange(line.startIndex..., in: line)
@@ -80,11 +82,13 @@ enum MeetingDocuments {
     static let transcriptName = "전사.txt"
     static let legacyTranscriptName = "회의록.txt"
     static let dataName = ".transcript.json"
+    static let originalTextName = "전사 원본.txt"
+    static let originalDataName = ".transcript-original.json"
     static let speakersName = ".speakers.json"
     static let minutesName = "회의록.md"
     static let metadataName = ".minutes.json"
     static let derivedNames = [transcriptName, legacyTranscriptName, dataName, speakersName, minutesName, metadataName,
-                               ".meeting-task-state.json"]
+                               originalTextName, originalDataName, ".meeting-task-state.json"]
 
     static func saveTranscript(_ document: TranscriptDocument, in folder: URL, offset: Double = 0) throws -> URL {
         try DocumentTransaction.repair(in: folder)
@@ -96,7 +100,7 @@ enum MeetingDocuments {
                 document.segments[i].end += offset
             }
         }
-        var files = [(dataName, try JSONEncoder().encode(document)), (transcriptName, Data(document.text().utf8))]
+        var files = try transcriptFiles(document, in: folder)
         let infoURL = folder.appendingPathComponent(RecordingInfo.fileName)
         if FileManager.default.fileExists(atPath: infoURL.path) {
             var info = try JSONDecoder().decode(RecordingInfo.self, from: RecordingInfo.readMetadata(infoURL))
@@ -105,8 +109,57 @@ enum MeetingDocuments {
                 files.append((RecordingInfo.fileName, try JSONEncoder().encode(info)))
             }
         }
-        try DocumentTransaction.save(files, in: folder)
+        let preserving = files.contains { $0.0 == originalTextName }
+        try DocumentTransaction.save(files, in: folder) {
+            if preserving, [originalTextName, originalDataName].contains(where: {
+                FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
+            }) {
+                throw RecordingError.invalid("먼저 저장한 전사 원본이 있습니다. 녹음을 다시 열어 주세요.")
+            }
+        }
         return folder.appendingPathComponent(transcriptName)
+    }
+
+    static func transcriptFiles(_ document: TranscriptDocument, in folder: URL) throws -> [(String, Data)] {
+        var current = document
+        current.priorSpeakerFingerprint = nil
+        let text = Data(current.text().utf8)
+        let json = try JSONEncoder().encode(current)
+        guard max(json.count, text.count) <= 16 * 1_024 * 1_024 else {
+            throw RecordingError.invalid("전사 데이터가 너무 큽니다.")
+        }
+        // 본문을 먼저 쓰면 JSON보다 나중에 변경된 외부 편집본을 구별할 수 있다.
+        var files = [(transcriptName, text), (dataName, json)]
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: folder.appendingPathComponent(originalTextName).path),
+              !fm.fileExists(atPath: folder.appendingPathComponent(originalDataName).path) else { return files }
+        let previousJSON = folder.appendingPathComponent(dataName)
+        let oldText = try transcriptURL(in: folder).map { try read($0, maxMiB: 16) }
+        let oldData: Data
+        if fm.fileExists(atPath: previousJSON.path) {
+            oldData = try read(previousJSON, maxMiB: 16)
+        } else if let oldText, let parsed = try? TranscriptDocument.parse(String(decoding: oldText, as: UTF8.self), title: current.title) {
+            oldData = try JSONEncoder().encode(parsed)
+        } else {
+            oldData = json
+        }
+        files.append((originalTextName, oldText ?? text))
+        files.append((originalDataName, oldData))
+        return files
+    }
+
+    private static func read(_ file: URL, maxMiB: Int) throws -> Data {
+        let limit = maxMiB * 1_024 * 1_024
+        let values = try FileManager.default.attributesOfItem(atPath: file.path)
+        guard values[.type] as? FileAttributeType == .typeRegular,
+              let size = values[.size] as? Int, size <= limit else {
+            throw RecordingError.invalid("전사 파일 크기와 형식을 확인하세요. \(file.lastPathComponent)")
+        }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: size + 1) ?? Data()
+        guard data.count == size else { throw CocoaError(.fileReadCorruptFile) }
+        return data
     }
 
     struct SpeakerAssignments: Codable { let fingerprint: String; let profiles: [SpeakerProfile] }
@@ -126,19 +179,39 @@ enum MeetingDocuments {
         try DocumentTransaction.repair(in: folder)
         let json = folder.appendingPathComponent(dataName)
         if FileManager.default.fileExists(atPath: json.path) {
-            guard (try json.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 16 * 1_024 * 1_024 else {
-                throw RecordingError.invalid("전사 데이터가 너무 큽니다. 녹음을 나누어 전사하세요.")
-            }
-            let data = try Data(contentsOf: json)
+            let data = try read(json, maxMiB: 16)
             var document = try JSONDecoder().decode(TranscriptDocument.self, from: data)
+            if let file = transcriptURL(in: folder), file.lastPathComponent == transcriptName,
+               let modified = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               let saved = try json.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               modified > saved {
+                let text = String(decoding: try read(file, maxMiB: 16), as: UTF8.self)
+                if text != document.text() {
+                    var edited = try TranscriptDocument.parse(text, title: title)
+                    document.priorSpeakerFingerprint = fingerprint(document)
+                    // 전사.txt는 정수 초만 표시하므로 같은 시각의 기존 정밀 타임코드를 보존한다.
+                    var cursor = 0
+                    for i in edited.segments.indices {
+                        let start = edited.segments[i].start
+                        while cursor < document.segments.count, floor(document.segments[cursor].start) < start {
+                            cursor += 1
+                        }
+                        guard cursor < document.segments.count, floor(document.segments[cursor].start) == start else { continue }
+                        edited.segments[i].start = document.segments[cursor].start
+                        edited.segments[i].end = document.segments[cursor].end
+                        cursor += 1
+                    }
+                    document.segments = edited.segments
+                }
+            }
             document.title = title
             return document
         }
         guard let url = transcriptURL(in: folder) else { throw RecordingError.invalid("먼저 녹음을 전사해 주세요.") }
-        guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 4 * 1_024 * 1_024 else {
-            throw RecordingError.invalid("전사 문서가 너무 큽니다. 녹음을 나누어 전사하세요.")
+        guard let text = String(data: try read(url, maxMiB: 4), encoding: .utf8) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
         }
-        return try TranscriptDocument.parse(String(contentsOf: url, encoding: .utf8), title: title)
+        return try TranscriptDocument.parse(text, title: title)
     }
 
     static func fingerprint(_ document: TranscriptDocument, profiles: [SpeakerProfile] = []) -> String {
@@ -151,7 +224,9 @@ enum MeetingDocuments {
         let saved = (try? RecordingInfo.readMetadata(folder.appendingPathComponent(speakersName)))
             .flatMap { try? JSONDecoder().decode(SpeakerAssignments.self, from: $0) }
         // 화자 번호는 재전사 때 달라질 수 있으므로 이전 이름을 임의로 붙이지 않는다.
-        let previous = saved != nil && saved?.fingerprint == fingerprint(document) ? saved?.profiles ?? [] : []
+        let previous = saved.flatMap {
+            $0.fingerprint == document.priorSpeakerFingerprint || $0.fingerprint == fingerprint(document) ? $0.profiles : nil
+        } ?? []
         let byID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return document.speakerIDs.map { byID[$0] ?? SpeakerProfile(id: $0) }
     }

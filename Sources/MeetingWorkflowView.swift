@@ -44,7 +44,7 @@ struct MeetingWorkflowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            MeetingManagementButton(library: library, recordings: [recording])
+            MeetingManagementButton(library: library, recorder: recorder, recordings: [recording])
             VStack(alignment: .leading, spacing: 10) {
                 Label("1. 음성 전사", systemImage: "waveform").font(.headline)
                 Text("선택한 트랙을 이 Mac에서 전사합니다. 다시 전사하면 이 녹음의 전사 문서를 갱신합니다.")
@@ -115,16 +115,13 @@ struct MeetingWorkflowView: View {
                         Text(document.warnings.joined(separator: "\n")).font(.caption).foregroundStyle(.orange)
                     }
                 } else {
-                    Text("회의록 작성을 선택하면 이 녹음을 먼저 전사합니다.")
+                    Text(notes.privacy.enabled ? "먼저 전사한 뒤 외부 AI에 보낼 내용을 확인하세요." : "회의록 작성을 선택하면 이 녹음을 먼저 전사합니다.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 MeetingGenerationSettings(notes: notes)
                 HStack {
-                    Button(notes.minutesURL == nil ? "회의록 작성" : "회의록 다시 작성") {
-                        recorder.generateMinutes([recording], track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
-                        notes.includeBookmarks = false
-                    }.buttonStyle(.borderedProminent)
-                        .disabled(busy || isQueued(.minutes) || notes.selectedStatus?.ready != true || (notes.document == nil && !Transcriber.isAvailable))
+                    MeetingMinutesButton(recorder: recorder, notes: notes, recordings: [recording],
+                                         track: track, maxSpeakers: maxSpeakers)
                     if let url = notes.minutesURL { Button("회의록 열기") { NSWorkspace.shared.open(url) } }
                     if generating, let id = recorder.transcriptionQueue.current?.id {
                         Button("취소") { recorder.transcriptionQueue.cancelCurrent(id) }
@@ -232,11 +229,12 @@ private struct MeetingGenerationSettings: View {
             TextField("추가 요청 · 예: 일정과 담당자 중심으로 정리", text: $notes.extraRequest, axis: .vertical)
                 .textFieldStyle(.roundedBorder).lineLimit(1...3)
             Toggle("이번 작성에 선택한 녹음의 책갈피 시각과 메모 포함", isOn: $notes.includeBookmarks)
+            Toggle("전송 전 개인정보 가리기와 미리보기", isOn: $notes.privacy.enabled)
             Text("회의록 작성 시 전사, 화자 정보, 템플릿과 추가 요청을 선택한 AI로 보냅니다. 위 옵션을 켜면 책갈피 메모도 함께 보냅니다.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
-        .onDisappear { notes.includeBookmarks = false }
+        .onDisappear { notes.includeBookmarks = false; notes.privacy.enabled = true }
     }
 }
 
@@ -251,7 +249,7 @@ struct BatchRecordingWorkflow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("녹음 \(recordings.count)개 선택").font(.title2.bold())
-            MeetingManagementButton(library: recorder.library, recordings: recordings)
+            MeetingManagementButton(library: recorder.library, recorder: recorder, recordings: recordings)
             TranscriptionTrackPicker(selection: $track, folders: recordings.map(\.folder))
             SpeakerOptions(maxSpeakers: $maxSpeakers)
             Button("선택한 녹음 전사 시작") {
@@ -260,16 +258,11 @@ struct BatchRecordingWorkflow: View {
             }.disabled(!recorder.canAddTranscriptions || !Transcriber.isAvailable)
             Divider()
             MeetingGenerationSettings(notes: notes)
-            Text("전사가 필요한 녹음은 먼저 전사한 뒤 회의록을 작성합니다.")
+            Text(notes.privacy.enabled ? "전사가 없는 녹음은 먼저 전사하세요. 미리보기에서 녹음별로 전송할 내용을 확인할 수 있습니다." : "전사가 필요한 녹음은 먼저 전사한 뒤 회의록을 작성합니다.")
                 .font(.caption).foregroundStyle(.secondary)
-            Button("선택한 녹음 회의록 작성") {
-                recorder.generateMinutes(recordings, track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
-                notes.includeBookmarks = false
-                if recorder.isTranscribing { openWindow(id: "transcriptions") }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!recorder.canAddTranscriptions || notes.selectedStatus?.ready != true)
+            MeetingMinutesButton(recorder: recorder, notes: notes, recordings: recordings,
+                                 track: track, maxSpeakers: maxSpeakers)
         }.padding(20).card()
-            .onChange(of: recordings.map(\.id)) { _, _ in notes.includeBookmarks = false }
+            .onChange(of: recordings.map(\.id)) { _, _ in notes.includeBookmarks = false; notes.privacy.enabled = true }
     }
 }

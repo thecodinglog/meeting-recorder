@@ -131,6 +131,7 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
             var timing = CMSampleTimingInfo()
             try checkAudio(CMSampleBufferGetSampleTimingInfo(sampleBuffer, at: 0, timingInfoOut: &timing), "마이크 시각 읽기")
             timing.presentationTimeStamp = CMSyncConvertTime(timing.presentationTimeStamp, from: clock, to: CMClockGetHostTimeClock())
+            guard !sink.discardingInput(at: timing.presentationTimeStamp) else { return }
             timing.decodeTimeStamp = .invalid
             var aligned: CMSampleBuffer?
             try checkAudio(CMSampleBufferCreateCopyWithNewTiming(
@@ -187,7 +188,9 @@ private final class SystemAudioTap {
             guard frames > 0 else { return }
             let pts = time.pointee.mFlags.contains(.hostTimeValid)
                 ? CMClockMakeHostTimeFromSystemUnits(time.pointee.mHostTime)
-                : CMClockGetTime(CMClockGetHostTimeClock())
+                : CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()),
+                                 CMTime(value: Int64(frames), timescale: CMTimeScale(asbd.mSampleRate)))
+            guard !sink.discardingInput(at: pts) else { return }
             do {
                 let sample = try AudioSamples.copy(data, format: format, frames: frames, time: pts)
                 sink.append(sample, microphone: false)

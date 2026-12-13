@@ -5,6 +5,7 @@ struct TranscriptionQueueView: View {
     @ObservedObject var recorder: Recorder
     @ObservedObject var queue: TranscriptionQueue
     @Environment(\.openWindow) private var openWindow
+    @State private var unavailable = false
 
     init(recorder: Recorder) {
         self.recorder = recorder
@@ -27,9 +28,10 @@ struct TranscriptionQueueView: View {
                 .disabled(!recorder.canAddTranscriptions || !Transcriber.isAvailable)
             }
             HStack(spacing: 14) {
-                Text("전체 \(queue.items.count)개")
+                Text("전체 \(queue.items.count + queue.reviews.count)개")
                 Text("대기 \(queue.waitingCount)")
-                Text("처리 중 \(queue.current == nil ? 0 : 1)").foregroundStyle(Theme.blue)
+                Text("처리 중 \(queue.isProcessing ? 1 : 0)").foregroundStyle(Theme.blue)
+                if !queue.reviews.isEmpty { Text("검토 \(queue.reviews.count)").foregroundStyle(.orange) }
                 Text("완료 \(queue.completedCount)")
                 Text("실패 \(queue.failedCount)").foregroundStyle(queue.failedCount > 0 ? Color.red : Color.secondary)
                 Spacer()
@@ -38,7 +40,17 @@ struct TranscriptionQueueView: View {
                     .help("완료·실패 항목을 목록에서 지웁니다. 원본과 전사 파일은 유지됩니다.")
             }
             .font(.callout.monospacedDigit())
-            if let reason = queue.waitingReason {
+            if let error = queue.persistenceError {
+                HStack {
+                    Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                    Button("다시 시도") {
+                        Task { await queue.retryPersistence(in: recorder.storage.folders) }
+                    }
+                }
+            } else if queue.isComparing {
+                Label("회의를 비교하고 있습니다. 다음 작업은 비교가 끝나면 시작합니다.", systemImage: "arrow.left.arrow.right")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if let reason = queue.waitingReason {
                 HStack {
                     Label(reason, systemImage: "pause.circle").font(.callout).foregroundStyle(.secondary)
                     if queue.hold == .battery {
@@ -53,23 +65,54 @@ struct TranscriptionQueueView: View {
                 Text("현재 새 작업을 추가할 수 없습니다.")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            if queue.items.isEmpty {
+            if queue.items.isEmpty && queue.reviews.isEmpty {
                 ContentUnavailableView("대기 중인 작업이 없습니다", systemImage: "doc.badge.plus",
                                        description: Text("녹음 목록에서 여러 항목을 선택해 전사하거나 회의록을 작성하세요."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
+                        ForEach(queue.reviews, id: \.id) { entry in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Label("검토 필요 · \(entry.source.lastPathComponent)", systemImage: "doc.text.magnifyingglass")
+                                        .font(.headline).lineLimit(1)
+                                    Text("이전 회의록 요청입니다. 녹음 목록에서 전송할 내용을 다시 확인하세요.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("녹음 열기") { openRecording(entry.source) }.disabled(recorder.library.isBusy)
+                                Button("목록에서 제외") { queue.removeReview(entry.id) }
+                            }.padding(14).card()
+                        }
                         ForEach(queue.items) { item in row(item) }
                     }.padding(2)
                 }
             }
-            Text("가져온 오디오와 전사는 앱 저장 폴더에 보관하며 녹음 목록에서 회의록을 작성할 수 있습니다. 큐 기록은 앱을 종료할 때까지 유지됩니다.")
+            Text("다음 실행에서 미완료 전사를 다시 시작합니다. 회의록은 내용을 다시 확인하고 요청할 때만 AI로 전송합니다.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(24)
         .frame(minWidth: 720, minHeight: 440)
         .background(Color(nsColor: .windowBackgroundColor))
+        .alert("이 녹음을 찾을 수 없습니다.", isPresented: $unavailable) {
+            Button("확인") {}
+        } message: {
+            Text("저장 위치와 녹음 폴더를 다시 확인하세요.")
+        }
+    }
+
+    private func openRecording(_ folder: URL) {
+        Task {
+            await recorder.library.refresh(select: folder)
+            guard recorder.library.selected?.folder.path == folder.path else {
+                unavailable = true
+                return
+            }
+            openWindow(id: "recordings")
+            NotificationCenter.default.post(name: RecordingSidebar.showRecording, object: folder)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private func row(_ item: TranscriptionQueue.Item) -> some View {
@@ -99,9 +142,15 @@ struct TranscriptionQueueView: View {
                     Button(item.request.kind == .minutes ? "작성 취소" : "전사 취소") { queue.cancelCurrent(item.id) }
                 }
                 if item.status == .failed {
-                    Button("재시도") { recorder.retryTranscription(item.id) }
-                        .disabled(!recorder.canAddTranscriptions || !queue.canRetry(item))
-                        .accessibilityLabel("\(item.source.lastPathComponent) \(item.request.kind.title) 재시도")
+                    if item.request.kind == .minutes {
+                        Button("내용 확인…") { openRecording(item.source) }
+                            .disabled(recorder.library.isBusy)
+                            .help("녹음 목록에서 현재 전사와 가림 설정을 확인하고 회의록을 다시 요청하세요.")
+                    } else {
+                        Button("재시도") { recorder.retryTranscription(item.id) }
+                            .disabled(!recorder.canAddTranscriptions || !queue.canRetry(item))
+                            .accessibilityLabel("\(item.source.lastPathComponent) \(item.request.kind.title) 재시도")
+                    }
                 }
                 if let output = item.output {
                     let title = item.request.kind == .minutes ? "회의록 열기" : "전사 열기"
@@ -109,13 +158,7 @@ struct TranscriptionQueueView: View {
                         .accessibilityLabel("\(item.source.lastPathComponent) \(title)")
                     if item.request.kind == .transcription {
                         Button("회의록 작성…") {
-                            Task {
-                                let folder = output.deletingLastPathComponent()
-                                await recorder.library.refresh(select: folder)
-                                openWindow(id: "recordings")
-                                NotificationCenter.default.post(name: RecordingSidebar.showRecording, object: folder)
-                                NSApp.activate(ignoringOtherApps: true)
-                            }
+                            openRecording(output.deletingLastPathComponent())
                         }.disabled(recorder.library.isBusy)
                     }
                 }

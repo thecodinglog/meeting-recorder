@@ -83,6 +83,7 @@ struct RecordingsView: View {
     @ObservedObject var recorder: Recorder
     @ObservedObject var notes: MeetingNotesModel
     @State private var confirmTrim = false
+    @State private var manageSpace = false
     @State private var editing = false
     @Environment(\.openWindow) private var openWindow
     @State private var selection: Set<URL>
@@ -128,7 +129,9 @@ struct RecordingsView: View {
                         ContentUnavailableView("녹음을 선택하세요", systemImage: "waveform",
                             description: Text("⌘ 키로 여러 녹음을, ⇧ 키로 연속된 녹음을 선택할 수 있습니다."))
                     }
-                    if let reason = recorder.transcriptionQueue.waitingReason {
+                    if recorder.transcriptionQueue.isComparing {
+                        Label("회의록 비교 중…", systemImage: "text.badge.checkmark")
+                    } else if let reason = recorder.transcriptionQueue.waitingReason {
                         Label(reason, systemImage: "pause.circle").foregroundStyle(.secondary)
                     } else if recorder.isTranscribing {
                         TranscriptionProgressView(source: recorder.transcribingSource?.lastPathComponent,
@@ -154,8 +157,20 @@ struct RecordingsView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .frame(minWidth: 820, minHeight: 630)
         .toolbar {
+            if let item = library.selected, selection == [item.id], library.minutesFolders.contains(item.folder) {
+                Menu("회의록 내보내기", systemImage: "square.and.arrow.up") {
+                    ForEach(MinutesExport.allCases, id: \.self) { format in
+                        Button(format.label + "…") { Task { await library.exportMinutes(format, recording: item) } }
+                    }
+                }
+                .help("회의록 내보내기")
+                .disabled(library.isBusy || recorder.isSaving || recorder.isRecording || !library.canModify(item))
+            }
+            Button("저장 공간", systemImage: "internaldrive") { manageSpace = true }
+                .disabled(library.isBusy || recorder.isSaving || recorder.isRecording)
             Button("작업 큐", systemImage: "list.bullet.rectangle") { openWindow(id: "transcriptions") }
         }
+        .sheet(isPresented: $manageSpace) { RecordingSpaceView(library: library) }
         .onAppear { library.isBrowsingRecordings = true }
         .task {
             await library.refresh()

@@ -22,8 +22,17 @@ final class RecordingLibrary: ObservableObject {
     private(set) var removingFolders = Set<URL>()
     var canModifyRecording: ((URL) -> Bool)?
 
-    private func canModify(_ recording: SavedRecording) -> Bool {
+    func canModify(_ recording: SavedRecording) -> Bool {
         recording.folder != activeRecordingFolder && canModifyRecording?(recording.folder) != false
+    }
+
+    func withTranscriptEdit(_ recording: SavedRecording, perform: () async throws -> Void) async throws {
+        guard !isBusy, !isLoading, selected == recording, canModify(recording), !recording.transcriptOutdated else {
+            throw RecordingError.invalid("녹음 작업을 마친 뒤 전사를 수정하세요.")
+        }
+        isBusy = true
+        defer { isBusy = false }
+        try await perform()
     }
     @Published private(set) var duration: Double = 0
     @Published private(set) var canCreateCompactAudio = false
@@ -60,6 +69,8 @@ final class RecordingLibrary: ObservableObject {
 
     @Published private(set) var baseFolder: URL
     private var stores: [URL: RecordingStore]
+    var storageRoots: Set<URL> { Set(stores.keys) }
+    private(set) var cleaningFolders = Set<URL>()
     private var player: AVPlayer?
     private var observer: Any?
     private var endObserver: NSObjectProtocol?
@@ -516,6 +527,39 @@ final class RecordingLibrary: ObservableObject {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             NSWorkspace.shared.open(folder)
         } catch { message = error.localizedDescription }
+    }
+
+    func exportMinutes(_ format: MinutesExport, recording: SavedRecording) async {
+        guard !isBusy, selected == recording, canModify(recording), activeRecordingFolder == nil else { return }
+        isBusy = true
+        defer { isBusy = false }
+        guard let destination = format.chooseDestination(for: recording) else { return }
+        do {
+            try await format.write(recording, to: destination, roots: storageRoots)
+            message = "회의록을 저장했습니다. \(destination.path)"
+        } catch { message = error.localizedDescription }
+    }
+
+    func cleanStorage(_ entries: [RecordingSpace.Entry]) async throws {
+        guard !isBusy, !entries.isEmpty, activeRecordingFolder == nil,
+              entries.compactMap(\.recording).allSatisfy(canModify) else {
+            throw RecordingError.invalid("녹음·저장·편집 또는 선택한 녹음의 작업을 마친 뒤 다시 시도하세요.")
+        }
+        isBusy = true
+        cleaningFolders = Set(entries.compactMap { $0.recording?.folder })
+        defer { cleaningFolders = []; isBusy = false }
+        do {
+            try await RecordingSpace.clean(entries, roots: storageRoots)
+        } catch {
+            await updateCompactAvailability()
+            throw error
+        }
+        await updateCompactAvailability()
+    }
+
+    private func updateCompactAvailability() async {
+        guard let selected, cleaningFolders.contains(selected.folder) else { return }
+        canCreateCompactAudio = (try? await RecordingStore.playbackMetadata(for: selected).canCreateCompactAudio) ?? false
     }
 
     private func cleanup() async {

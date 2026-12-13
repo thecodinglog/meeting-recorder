@@ -7,10 +7,17 @@ enum DocumentTransaction {
     private static let pending = ".meeting-documents-pending"
     private static let allowed = Set([MeetingDocuments.transcriptName, MeetingDocuments.dataName,
                                       MeetingDocuments.minutesName, MeetingDocuments.metadataName,
-                                      RecordingInfo.fileName])
+                                      MeetingDocuments.speakersName, MeetingDocuments.originalTextName,
+                                      MeetingDocuments.originalDataName,
+                                      RecordingInfo.fileName, QueueReceipt.fileName])
     private static let fm = FileManager.default
 
-    static func save(_ files: [(String, Data)], in folder: URL) throws {
+    static func save(_ files: [(String, Data)], in folder: URL, validate: (() throws -> Void)? = nil) throws {
+        var files = files
+        // 문서와 같은 트랜잭션으로 작업 완료를 기록한다. 큐 정리 전에 종료돼도 재실행하지 않는다.
+        if let id = QueueReceipt.current {
+            files.append((QueueReceipt.fileName, Data(id.uuidString.utf8)))
+        }
         try exclusively(in: folder) {
             try rollback(in: folder)
             let stage = temporary(in: folder)
@@ -29,6 +36,7 @@ enum DocumentTransaction {
             }
             let journal = folder.appendingPathComponent(pending)
             try Data().write(to: stage.appendingPathComponent("v1"))
+            try validate?()
             try fm.moveItem(at: stage, to: journal)
             do {
                 for (name, _) in files {

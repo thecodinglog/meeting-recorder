@@ -41,6 +41,24 @@ final class ResourceMonitor {
         onBattery = battery
         onChange?()
     }
+
+    /// 앱 시작 전에 이미 메모리가 부족한 경우를 보완한다. 비활성 페이지도 회수할 수 있는
+    /// 여유분에 포함하고, 조회할 수 없으면 macOS의 메모리 압박 이벤트만 사용한다.
+    nonisolated static func limitedStartupMemory() -> Bool {
+        var info = vm_statistics64_data_t()
+        let capacity = MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(capacity)
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return false }
+        let pages = UInt64(info.free_count) + UInt64(info.inactive_count)
+        return pages * UInt64(getpagesize()) < 512 * 1_024 * 1_024
+    }
 }
 
 /// 한 작업에서 순서대로 실행한 자식 프로세스의 최대 메모리 표본을 보관한다.

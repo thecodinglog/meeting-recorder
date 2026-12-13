@@ -64,9 +64,13 @@ final class RecordingJournal {
         try file.write(contentsOf: record)
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastSync >= 1 {
-            for file in files.values { try file.synchronize() }
-            lastSync = now
+            try synchronize()
         }
+    }
+
+    func synchronize() throws {
+        for file in files.values { try file.synchronize() }
+        lastSync = ProcessInfo.processInfo.systemUptime
     }
 
     func finish() throws {

@@ -14,6 +14,11 @@ final class AudioSink: NSObject, @unchecked Sendable {
     private let microphoneNormalizer = AudioNormalizer(channels: 1)
     private var microphoneMuted = false
     private var microphoneResumeTime: CMTime = .negativeInfinity
+    private var pauseTime: CMTime?
+    private var resumeTime: CMTime = .negativeInfinity
+    private var pausedDuration: CMTime = .zero
+    // 정지 직전의 지연된 버퍼는 경계까지만 저장한다. 정지 중인 버퍼는 복사를 생략한다.
+    func discardingInput(at time: CMTime) -> Bool { pauseTime.map { time >= $0 } ?? false }
     private var inputFailure: Error?
     private var journal: RecordingJournal?
     private var verifiedTracks = Set<URL>()
@@ -39,16 +44,55 @@ final class AudioSink: NSObject, @unchecked Sendable {
         }
     }
 
+    func setPaused(_ paused: Bool, at time: CMTime) {
+        queue.sync {
+            if paused {
+                guard pauseTime == nil else { return }
+                pauseTime = time
+            } else {
+                guard let began = pauseTime, time >= began else { return }
+                pausedDuration = CMTimeAdd(pausedDuration, CMTimeSubtract(time, began))
+                resumeTime = time
+                pauseTime = nil
+            }
+            systemNormalizer.reset()
+            microphoneNormalizer.reset()
+            levelLock.withLock { systemPeak = 0; microphonePeak = 0 }
+            if paused {
+                queue.async { [self] in
+                    do { try journal?.synchronize() }
+                    catch { inputFailure = error; onStop?(error) }
+                }
+            }
+        }
+    }
+
+    /// AAC와 복구용 PCM에 같은 시각을 기록해 일시정지 구간이 복구 후에도 남지 않게 한다.
+    private func adjusted(_ sample: CMSampleBuffer) throws -> CMSampleBuffer {
+        guard pausedDuration > .zero else { return sample }
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000),
+            presentationTimeStamp: CMTimeSubtract(sample.presentationTimeStamp, pausedDuration),
+            decodeTimeStamp: .invalid)
+        var retimed: CMSampleBuffer?
+        try checkAudio(CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault,
+            sampleBuffer: sample, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &retimed),
+            "일시정지 구간 제외")
+        guard let retimed else { throw CaptureFailure.message("녹음 재개 시각을 맞출 수 없습니다.") }
+        return retimed
+    }
+
     /// 두 캡처 모두 queue에서 호출한다. 파일 쓰기와 변환기의 동시 접근을 막는다.
     func append(_ sampleBuffer: CMSampleBuffer, microphone isMicrophone: Bool) {
         guard sampleBuffer.isValid, sampleBuffer.numSamples > 0 else { return }
         guard inputFailure == nil else { return }
         do {
+            guard let clipped = try AudioSamples.slice(sampleBuffer, from: resumeTime, until: pauseTime) else { return }
             let normalizer = isMicrophone ? microphoneNormalizer : systemNormalizer
             // 다시 켠 뒤 늦게 도착한 마이크 버퍼도 캡처 시각으로 걸러낸다.
-            let silence = isMicrophone && (microphoneMuted || sampleBuffer.presentationTimeStamp < microphoneResumeTime)
-            let input = silence ? try AudioSamples.silence(matching: sampleBuffer) : sampleBuffer
-            guard let sample = try normalizer.convert(input) else { return }
+            let silence = isMicrophone && (microphoneMuted || clipped.presentationTimeStamp < microphoneResumeTime)
+            let input = silence ? try AudioSamples.silence(matching: clipped) : clipped
+            guard let converted = try normalizer.convert(input) else { return }
+            let sample = try adjusted(converted)
             if journal == nil { journal = try RecordingJournal(folder: folder) }
             try journal?.append(sample, microphone: isMicrophone)
             let writer = isMicrophone ? microphone : system

@@ -1,6 +1,46 @@
 import AVFoundation
 
 enum AudioSamples {
+    /// 정지·재개 시각에 걸치는 PCM만 잘라 변환기에 넘긴다. 각 채널의 바이트 범위를 따로 계산한다.
+    static func slice(_ sample: CMSampleBuffer, from resume: CMTime, until pause: CMTime?) throws -> CMSampleBuffer? {
+        let start = sample.presentationTimeStamp
+        guard let description = sample.formatDescription, start.isNumeric else { return nil }
+        if let pause, start >= pause { return nil }
+        if pause == nil, start >= resume { return sample }
+        let format = AVAudioFormat(cmAudioFormatDescription: description)
+        let rate = CMTimeScale(format.sampleRate.rounded())
+        guard rate > 0 else { return nil }
+        func offset(_ time: CMTime) -> Int {
+            let delta = CMTimeSubtract(time, start)
+            return min(sample.numSamples, Int(CMTimeConvertScale(delta, timescale: rate,
+                method: .roundTowardPositiveInfinity).value))
+        }
+        let first = start < resume ? offset(resume) : 0
+        let last = pause.map(offset) ?? sample.numSamples
+        guard last > first else { return nil }
+        guard first != 0 || last != sample.numSamples else { return sample }
+        let count = last - first
+        let stride = Int(format.streamDescription.pointee.mBytesPerFrame)
+        guard stride > 0, let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
+            throw CaptureFailure.message("일시정지 구간을 분리할 수 없습니다.")
+        }
+        pcm.frameLength = pcm.frameCapacity
+        let destination = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
+        try sample.withAudioBufferList { input, _ in
+            guard input.count == destination.count else { throw CaptureFailure.message("채널 수를 확인할 수 없습니다.") }
+            for index in input.indices {
+                guard let src = input[index].mData, let dst = destination[index].mData,
+                      last * stride <= Int(input[index].mDataByteSize),
+                      count * stride <= Int(destination[index].mDataByteSize) else {
+                    throw CaptureFailure.message("오디오 데이터 길이가 맞지 않습니다.")
+                }
+                memcpy(dst, src.advanced(by: first * stride), count * stride)
+            }
+        }
+        return try copy(pcm.audioBufferList, format: format, frames: count,
+                        time: CMTimeAdd(start, CMTime(value: Int64(first), timescale: rate)))
+    }
+
     static func silence(matching sample: CMSampleBuffer) throws -> CMSampleBuffer {
         guard let description = sample.formatDescription,
               let pcm = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(cmAudioFormatDescription: description),

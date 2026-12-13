@@ -21,6 +21,7 @@ final class RecordingBookmarks: ObservableObject {
     @Published private(set) var shortcutAvailable = false
     private var folder: URL?
     private var started: TimeInterval = 0
+    private var recordingTime: (() -> TimeInterval?)?
     private var key: EventHotKeyRef?
     private var handler: EventHandlerRef?
 
@@ -64,9 +65,10 @@ final class RecordingBookmarks: ObservableObject {
         }.joined(separator: "\n")
     }
 
-    func begin(folder: URL, useShortcut: Bool = !LaunchMode.isCheck) {
+    func begin(folder: URL, useShortcut: Bool = !LaunchMode.isCheck, recordingTime: (() -> TimeInterval?)? = nil) {
         end()
         self.folder = folder
+        self.recordingTime = recordingTime
         started = ProcessInfo.processInfo.systemUptime
         guard useShortcut else { return }
         // 녹음 중 ⌥⌘B 조합만 등록한다. 다른 앱의 키 입력을 감시하지 않는다.
@@ -91,8 +93,12 @@ final class RecordingBookmarks: ObservableObject {
 
     func add(elapsed: TimeInterval? = nil) {
         guard let folder else { return }
-        let mark = RecordingBookmark(time: (elapsed ?? (ProcessInfo.processInfo.systemUptime - started)) - 10,
-                                     note: note)
+        let position: TimeInterval
+        if let recordingTime {
+            guard let value = recordingTime() else { return }
+            position = value
+        } else { position = elapsed ?? (ProcessInfo.processInfo.systemUptime - started) }
+        let mark = RecordingBookmark(time: position - 10, note: note)
         do {
             var marks = try Self.read(in: folder)
             marks.append(mark)
@@ -109,6 +115,7 @@ final class RecordingBookmarks: ObservableObject {
         handler = nil
         shortcutAvailable = false
         folder = nil
+        recordingTime = nil
         note = ""
         message = nil
     }

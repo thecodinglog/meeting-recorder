@@ -284,3 +284,42 @@ struct AudioBackpressureTests {
         }
     }
 }
+
+extension AudioCaptureTests {
+    @Test(arguments: [false, true])
+    func pauseRemovesBothTracksFromFilesAndRecovery(restore: Bool) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let sink = AudioSink(folder: folder, canAppend: { !restore && $0.isReadyForMoreMediaData })
+        func at(_ t: Double) -> CMTime { CMTime(seconds: t, preferredTimescale: 48_000) }
+        func append(_ t: Double) throws {
+            for mic in [true, false] {
+                let input = try tone(channels: mic ? 1 : 2, seconds: 0.25, time: t)
+                sink.queue.sync { sink.append(input, microphone: mic) }
+            }
+        }
+        try append(100)
+        sink.setPaused(true, at: at(100.25))
+        try append(103)
+        sink.setPaused(false, at: at(125.25))
+        try append(120) // 장치에서 늦게 도착한 일시정지 구간
+        try append(125.25)
+        sink.setPaused(true, at: at(125.5))
+        sink.setPaused(false, at: at(132.5))
+        try append(132.375) // 재개 시각 뒤쪽 절반만 저장
+        sink.setPaused(true, at: at(132.75))
+        try append(132.625) // 정지 시각 앞쪽 절반만 저장
+        try append(140)
+        let result = await sink.finish()
+        #expect(result.errors.isEmpty)
+        #expect(result.tracks.count == 2)
+        for (name, channels) in RecordingJournal.names {
+            let journal = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent(name + ".pcm")
+            let journalBytes = try journal.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            #expect(journalBytes == 4 * 20 + 3 * channels * 12_000 * 2)
+            let output = folder.appendingPathComponent(name + ".m4a")
+            #expect(abs(try await RecordingStore.duration(output) - 0.75) < 0.05)
+        }
+    }
+}

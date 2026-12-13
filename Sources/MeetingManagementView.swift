@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MeetingManagementButton: View {
     @ObservedObject var library: RecordingLibrary
+    let recorder: Recorder
     let recordings: [SavedRecording]
     @State private var showing = false
 
@@ -10,13 +11,14 @@ struct MeetingManagementButton: View {
         Button("프로젝트 · 할 일", systemImage: "checklist") { showing = true }
             .disabled(library.isBusy)
             .sheet(isPresented: $showing) {
-                MeetingManagementView(library: library, targets: Set(recordings.map(\.id)))
+                MeetingManagementView(library: library, recorder: recorder, targets: Set(recordings.map(\.id)))
             }
     }
 }
 
 private struct MeetingManagementView: View {
     @ObservedObject var library: RecordingLibrary
+    let recorder: Recorder
     let targets: Set<URL>
     @Environment(\.dismiss) private var dismiss
     @AppStorage("minutes.myName") private var myName = ""
@@ -32,6 +34,7 @@ private struct MeetingManagementView: View {
     @State private var message: String?
     @State private var error: String?
     @State private var reminder: ReminderRequest?
+    @State private var comparing = false
 
     private struct ReminderRequest: Identifiable {
         let recording: SavedRecording
@@ -74,6 +77,12 @@ private struct MeetingManagementView: View {
             }
             if showProjects {
                 assignmentControls
+                HStack {
+                    Button("이전 회의와 비교…", systemImage: "doc.on.doc") { comparing = true }
+                        .disabled(loading || saving || candidates.count < 2)
+                    Text("위에서 프로젝트를 고른 뒤 비교할 회의록 두 건을 선택하세요.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             } else {
                 HStack {
                     Toggle("내 할 일만", isOn: $onlyMine)
@@ -98,6 +107,9 @@ private struct MeetingManagementView: View {
         .padding(22)
         .frame(minWidth: 680, idealWidth: 760, minHeight: 480, idealHeight: 570)
         .interactiveDismissDisabled(saving)
+        .sheet(isPresented: $comparing) {
+            MeetingComparisonView(recorder: recorder, notes: recorder.notes, recordings: candidates)
+        }
         .task(id: library.documentRevision) { await reload() }
         .alert(item: $reminder) { request in
             Alert(title: Text("미리 알림에 추가할까요?"),
@@ -105,6 +117,12 @@ private struct MeetingManagementView: View {
                   primaryButton: .default(Text("추가")) { Task { await export(request) } },
                   secondaryButton: .cancel(Text("취소")))
         }
+    }
+
+    private var candidates: [SavedRecording] {
+        guard let project, !project.isEmpty else { return [] }
+        return entries.filter { $0.project == project && !$0.recording.transcriptOutdated &&
+            library.minutesFolders.contains($0.id) }.map(\.recording)
     }
 
     @ViewBuilder private var content: some View {

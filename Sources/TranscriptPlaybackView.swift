@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import Combine
 
@@ -29,6 +30,8 @@ private struct TranscriptReader: View {
     @State private var results: [TranscriptPlayback.Cue] = []
     @State private var loading = false
     @State private var error: String?
+    @State private var editor: TranscriptEditTarget?
+    @State private var original: URL?
 
     private var minutes: URL? { showMinutes || notes.document == nil ? notes.minutesURL : nil }
     private var names: [String: String] {
@@ -63,6 +66,9 @@ private struct TranscriptReader: View {
             Label("전사·회의록에서 바로 듣기", systemImage: "text.magnifyingglass").font(.headline)
         }
         .padding(16).card()
+        .sheet(item: $editor) { target in
+            TranscriptEditView(library: library, notes: notes, recording: recording, target: target)
+        }
         .onChange(of: libraryQuery, initial: true) { _, value in
             query = value
             if !value.isEmpty { expanded = true }
@@ -96,6 +102,17 @@ private struct TranscriptReader: View {
                     }.labelsHidden().frame(maxWidth: 145)
                 }
             }
+            if minutes == nil, let document = notes.document {
+                HStack {
+                    Button("교정 사전…", systemImage: "character.book.closed") {
+                        editor = TranscriptEditTarget(document: document, index: nil)
+                    }
+                    .disabled(library.isBusy || !library.canModify(recording))
+                    if let original {
+                        Button("전사 원본 열기") { NSWorkspace.shared.open(original) }
+                    }
+                }
+            }
             if loading {
                 ProgressView().controlSize(.small)
             } else if let error {
@@ -109,7 +126,8 @@ private struct TranscriptReader: View {
             } else {
                 Text("\(results.count)건 · 문장을 누르면 표시된 시각 3초 전부터 재생합니다.")
                     .font(.caption).foregroundStyle(.secondary)
-                CueList(cues: results, names: displayNames, clock: library.clock) { cue in
+                CueList(cues: results, names: displayNames, clock: library.clock,
+                        edit: minutes == nil && library.canModify(recording) ? edit : nil) { cue in
                     library.pause()
                     library.seek(to: cue.playFrom)
                     library.togglePlayback()
@@ -119,12 +137,20 @@ private struct TranscriptReader: View {
         }
     }
 
+    private func edit(_ cue: TranscriptPlayback.Cue) {
+        guard let document = notes.document, document.segments.indices.contains(cue.id),
+              document.segments[cue.id].text == cue.text else { return }
+        editor = TranscriptEditTarget(document: document, index: cue.id)
+    }
+
     private func load() async {
         index = nil
         results = []
         loading = true
         error = nil
         speaker = ""
+        let originalURL = recording.folder.appendingPathComponent(MeetingDocuments.originalTextName)
+        original = FileManager.default.fileExists(atPath: originalURL.path) ? originalURL : nil
         do {
             let loaded = try await TranscriptPlayback.load(segments: notes.document?.segments ?? [],
                 minutesURL: minutes, offset: recording.mainOffset, duration: library.duration)
@@ -158,6 +184,7 @@ private struct CueList: View {
     let cues: [TranscriptPlayback.Cue]
     let names: [String: String]
     let clock: PlaybackClock
+    let edit: ((TranscriptPlayback.Cue) -> Void)?
     let play: (TranscriptPlayback.Cue) -> Void
     @State private var active: Int?
     @State private var follow = true
@@ -165,22 +192,15 @@ private struct CueList: View {
     var body: some View {
         ScrollViewReader { proxy in
             List(cues) { cue in
-                Button { play(cue) } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(RecordingLibrary.time(cue.start))
-                            .font(.system(.caption, design: .monospaced)).foregroundStyle(Theme.blue)
-                        VStack(alignment: .leading, spacing: 3) {
-                            if !cue.speaker.isEmpty {
-                                Text(names[cue.speaker] ?? cue.speaker).font(.caption.bold()).foregroundStyle(.secondary)
-                            }
-                            Text(cue.text).multilineTextAlignment(.leading)
-                        }
-                        Spacer(minLength: 0)
+                HStack {
+                    playButton(cue)
+                    if let edit {
+                        Button { edit(cue) } label: { Image(systemName: "pencil") }
+                            .buttonStyle(DocumentButtonStyle())
+                            .help("발화 내용과 화자 수정 · 단어 선택 후 사전 등록")
+                            .accessibilityLabel("발화 내용과 화자 수정")
                     }
-                    .padding(6).contentShape(Rectangle())
-                    .background(active == cue.id ? Theme.blue.opacity(0.15) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6))
-                }.buttonStyle(.plain)
+                }
             }
             .listStyle(.plain)
             .frame(height: 230)
@@ -192,5 +212,24 @@ private struct CueList: View {
             }
             Toggle("현재 발화 따라가기", isOn: $follow).font(.caption)
         }
+    }
+
+    private func playButton(_ cue: TranscriptPlayback.Cue) -> some View {
+        Button { play(cue) } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(RecordingLibrary.time(cue.start))
+                    .font(.system(.caption, design: .monospaced)).foregroundStyle(Theme.blue)
+                VStack(alignment: .leading, spacing: 3) {
+                    if !cue.speaker.isEmpty {
+                        Text(names[cue.speaker] ?? cue.speaker).font(.caption.bold()).foregroundStyle(.secondary)
+                    }
+                    Text(cue.text).multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(6).contentShape(Rectangle())
+            .background(active == cue.id ? Theme.blue.opacity(0.15) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6))
+        }.buttonStyle(.plain)
     }
 }
