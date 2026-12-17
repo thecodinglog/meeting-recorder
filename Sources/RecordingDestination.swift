@@ -67,20 +67,6 @@ struct RecordingDestination: Sendable {
         return Int64(value)
     }
 
-    static func estimate(root: URL, microphone: Bool, allowCreation: Bool = false) async -> Int? {
-        let fm = FileManager.default
-        let exists = fm.fileExists(atPath: root.path)
-        guard exists || allowCreation else { return nil }
-        let available = exists ? root : root.deletingLastPathComponent()
-        guard let bytes = capacity(available) else { return nil }
-        if needsProtection(root), let local = capacity(fm.homeDirectoryForCurrentUser) {
-            let localMinutes = RecordingAlertState.remainingMinutes(bytes: local, withMicrophone: microphone)
-            let finalMinutes = Int(max(0, bytes - 64 * 1_024 * 1_024) / ((microphone ? 64_000 : 48_000) * 60))
-            return min(localMinutes, finalMinutes)
-        }
-        return RecordingAlertState.remainingMinutes(bytes: bytes, withMicrophone: microphone)
-    }
-
     init(root: URL, name: String, protectedRoot: URL?) throws {
         let fm = FileManager.default
         let target = root.appendingPathComponent(name, isDirectory: true)

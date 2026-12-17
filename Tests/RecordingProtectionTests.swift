@@ -52,7 +52,6 @@ struct RecordingProtectionTests {
         let plan = try f.prepare()
         let fm = FileManager.default
         try fm.moveItem(at: f.external, to: f.root.appendingPathComponent("offline", isDirectory: true))
-        #expect(await RecordingDestination.estimate(root: f.external, microphone: true) == nil)
         await #expect(throws: (any Error).self) { try await plan.publish() }
         try fm.createDirectory(at: f.external, withIntermediateDirectories: false)
         await #expect(throws: (any Error).self) { try await plan.publish() }

@@ -362,9 +362,6 @@ struct PanelView: View {
             }
             .reveal(revealed, index: 2)
 
-            if !recorder.isRecording, !recorder.isSaving, !recorder.isStarting, !LaunchMode.isCheck {
-                RecordingCapacityPreview(root: recorder.baseFolder, microphone: recorder.includeMicrophone)
-            }
             if recorder.isRecording {
                 Button { recorder.togglePause() } label: {
                     Label(recorder.isPaused ? "녹음 재개" : "일시정지",

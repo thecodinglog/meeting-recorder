@@ -110,10 +110,11 @@ final class RecordingAlertMonitor: ObservableObject {
     private let panel = RecordingAlertPanel()
 
     var capacityText: String? {
-        guard let minutes = remainingMinutes else { return diskWarning ? "저장 공간을 확인할 수 없습니다." : nil }
+        guard diskWarning else { return nil }
+        guard let minutes = remainingMinutes else { return "저장 공간을 확인할 수 없습니다." }
         if minutes == 0 { return "저장 공간 부족 · 남은 시간 1분 미만" }
         let time = minutes >= 60 ? "\(minutes / 60)시간 \(minutes % 60)분" : "\(minutes)분"
-        return diskWarning ? "저장 공간 부족 · 약 \(time) 남음" : "예상 녹음 가능 시간 약 \(time)"
+        return "저장 공간 부족 · 약 \(time) 남음"
     }
 
     func begin(folder: URL, withMicrophone: Bool) {
@@ -237,25 +238,6 @@ private final class RecordingAlertDevices {
         for (original, listener) in listeners {
             var address = original
             AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener)
-        }
-    }
-}
-
-struct RecordingCapacityPreview: View {
-    let root: URL
-    let microphone: Bool
-    @State private var minutes: Int?
-    var body: some View {
-        Group {
-            if let minutes {
-                let time = minutes == 0 ? "1분 미만" : minutes >= 60 ? "\(minutes / 60)시간 \(minutes % 60)분" : "\(minutes)분"
-                Label("예상 녹음 가능 시간 \(time)", systemImage: "internaldrive")
-                    .font(.caption).foregroundStyle(minutes < 30 ? Color.orange : Color.secondary)
-            } else { Color.clear.frame(height: 0) }
-        }.task(id: "\(root.path)/\(microphone)") {
-            let value = await RecordingDestination.estimate(root: root, microphone: microphone,
-                                                            allowCreation: root == RecordingStorage.defaultFolder)
-            if !Task.isCancelled { minutes = value }
         }
     }
 }
