@@ -23,8 +23,6 @@ struct RecordingRangeTests {
     @Test func overlappingRangesCanBeEditedAndRemovedIndividually() throws {
         let test = try Fixture()
         defer { test.remove() }
-        let point = RecordingBookmark(time: 2, note: "질문")
-        try RecordingBookmarks.save([point], in: test.folder)
         #expect(try RecordingRanges.read(in: test.folder).isEmpty)
         let first = RecordingRange(name: "결론", start: 2, end: 7)
         var other = RecordingRange(name: "논의", start: 1, end: 4)
@@ -39,7 +37,6 @@ struct RecordingRangeTests {
         #expect(try RecordingRanges.read(in: test.folder) == updated)
         let kept = try RecordingRanges.updating(first, removing: true, in: test.folder, duration: 10)
         #expect(kept.map(\.id) == [other.id])
-        #expect(try RecordingBookmarks.read(in: test.folder) == [point])
     }
 
     @Test func trimsBothEdgesAndShiftsAgainOnNextEdit() throws {

@@ -18,28 +18,28 @@ struct TranscriptEditTests {
         return folder
     }
 
-    @Test func dictionaryUsesProjectOverrideAndLongestTermWithoutRecursion() async throws {
+    @Test func dictionaryUsesLongestTermWithoutRecursionAndIgnoresLegacyProjectRules() async throws {
         let suite = UUID().uuidString
         let prefs = try #require(UserDefaults(suiteName: suite))
         defer { prefs.removePersistentDomain(forName: suite) }
+        let legacy = #"[{"id":"\#(UUID().uuidString)","source":"수파","replacement":"Super","project":"개발"}]"#
+        prefs.set(Data(legacy.utf8), forKey: "transcript.correctionRules")
         var terms = CorrectionDictionary(preferences: prefs)
-        try terms.register("수파", as: "수퍼", project: "", preferences: prefs)
-        try terms.register("수퍼", as: "수퍼2", project: "", preferences: prefs)
-        try terms.register("수파 앱", as: "Super App", project: "", preferences: prefs)
-        try terms.register("수파", as: "수퍼 A", project: "개발", preferences: prefs)
-        try terms.register("수파", as: "Super", project: "개발", preferences: prefs)
+        #expect(terms.rules.isEmpty)
+        try terms.register("수파", as: "수퍼 A", preferences: prefs)
+        try terms.register("수파", as: "수퍼", preferences: prefs)
+        try terms.register("수퍼", as: "수퍼2", preferences: prefs)
+        try terms.register("수파 앱", as: "Super App", preferences: prefs)
         let restored = CorrectionDictionary(preferences: prefs)
-        #expect(restored.rules.count == 4)
-        let local = try await restored.preview(document, project: "개발")
-        #expect(local.map(\.after.text) == ["Super App 안내", "Super 검토"])
-        let shared = try await restored.preview(document, project: "영업")
+        #expect(restored.rules.count == 3)
+        let shared = try await restored.preview(document)
         #expect(shared.map(\.after.text) == ["Super App 안내", "수퍼 검토"])
         #expect(shared[0].before.text == "수파 앱 안내")
         #expect(shared[0].after.start == document.segments[0].start)
-        let rule = try #require(terms.rules.first { $0.project == "개발" })
+        let rule = try #require(terms.rules.first { $0.source == "수파" })
         try terms.remove(rule, preferences: prefs)
-        #expect(try await terms.preview(document, project: "개발") == shared)
-        #expect(throws: RecordingError.self) { try terms.register(" ", as: "오류", project: "", preferences: prefs) }
+        #expect(try await terms.preview(document).map(\.after.text) == ["Super App 안내"])
+        #expect(throws: RecordingError.self) { try terms.register(" ", as: "오류", preferences: prefs) }
     }
 
     @Test func savesSelectedChangesWithNamesOriginalAndStaleMinutes() async throws {

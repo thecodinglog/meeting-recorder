@@ -208,9 +208,6 @@ struct AudioCaptureTests {
         #expect(state.observe(now: 90, system: 0, microphone: 1, micEnabled: true, systemEnabled: false).isEmpty)
         #expect(state.observe(now: 149, system: 0, microphone: 1, micEnabled: true).isEmpty)
         #expect(state.observe(now: 150, system: 0, microphone: 1, micEnabled: true) == [.system])
-        var meter = RecordingQualityMeter()
-        meter.observe(microphone: false, start: 0, duration: 9, level: 0, muted: true)
-        #expect(meter.report(withMicrophone: false).events.isEmpty)
     }
 
     @Test func systemOnlyRecordingDoesNotCreateMicrophoneFile() async throws {
@@ -342,8 +339,6 @@ struct AudioBackpressureTests {
         let result = await sink.finish()
         #expect(result.errors.isEmpty)
         #expect(result.tracks.count == inputs.count)
-        let quality = sink.qualityReport(withMicrophone: true)
-        #expect(quality.interruptions == 0)
         for track in result.tracks {
             let length = try await RecordingStore.duration(track.url)
             #expect(abs(length - Double(seconds)) < 0.1)
@@ -363,7 +358,7 @@ struct AudioBackpressureTests {
         try sink.completeRecovery(tracks: result.tracks)
         #expect(!RecordingRecovery.isPending(in: folder))
         let end = usage()
-        print("AUDIO_CAPTURE elapsed=\(elapsed) maxWindowCPU=\(maxCPU) interruptions=\(quality.interruptions)")
+        print("AUDIO_CAPTURE elapsed=\(elapsed) maxWindowCPU=\(maxCPU)")
         print("AUDIO_PROBE mode=\(mode) duration=\(length) captureCPUSeconds=\(captured.cpu-start.cpu) saveCPUSeconds=\(end.cpu-captured.cpu) peakRSSMiB=\(end.rss)")
         if mode == "whisper" {
             let childStart = usage(RUSAGE_CHILDREN)
@@ -406,9 +401,6 @@ extension AudioCaptureTests {
         let result = await sink.finish()
         #expect(result.errors.isEmpty)
         #expect(result.tracks.count == 2)
-        let quality = sink.qualityReport(withMicrophone: true)
-        #expect(quality.interruptions == 0)
-        #expect(quality.events.isEmpty)
         for (name, channels) in RecordingJournal.names {
             let journal = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent(name + ".pcm")
             let journalBytes = try journal.resourceValues(forKeys: [.fileSizeKey]).fileSize

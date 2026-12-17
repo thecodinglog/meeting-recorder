@@ -242,8 +242,7 @@ enum RecordingRecovery {
         let tracks = try await render(directory: directory, into: stage)
         try saveOffsets(tracks, in: stage)
         if !edited {
-            for name in [RecordingBookmarks.fileName, RecordingQuality.fileName, RecordingRanges.fileName,
-                         RecordingFavorite.fileName, MeetingMemo.fileName] {
+            for name in [RecordingRanges.fileName, RecordingFavorite.fileName] {
                 let original = folder.appendingPathComponent(name)
                 if RecordingSpace.File(original) != nil {
                     try RecordingInfo.readMetadata(original).write(to: stage.appendingPathComponent(name), options: .withoutOverwriting)

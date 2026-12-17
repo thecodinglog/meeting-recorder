@@ -8,11 +8,6 @@ struct PlaybackSilence: Sendable {
     private var end = 0.0
     private static let margin = 0.25
 
-    // 건너뛰기용 구간의 앞뒤에 남겨 둔 소리까지 포함해서 무음 길이를 계산한다.
-    var longSilenceSeconds: Double {
-        ranges.reduce(0.0) { $0 + ($1.upperBound - $1.lowerBound) + Self.margin * 2 }
-    }
-
     init(ranges: [Range<Double>] = []) {
         self.ranges = ranges
     }

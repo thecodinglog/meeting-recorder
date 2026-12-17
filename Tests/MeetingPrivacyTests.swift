@@ -82,45 +82,4 @@ struct MeetingPrivacyTests {
         let changed = MeetingPayload(document: document, profiles: profiles, request: "새 요청")
         #expect(throws: RecordingError.self) { try approval.validated(changed, using: redactor) }
     }
-
-    @Test func previousMeetingUsesOnlyChosenMinutesAndLocalCompletion() async throws {
-        let a = try folder()
-        defer { try? FileManager.default.removeItem(at: a) }
-        let b = try folder()
-        defer { try? FileManager.default.removeItem(at: b) }
-        func recording(_ folder: URL, at seconds: Double) -> SavedRecording {
-            SavedRecording(folder: folder, title: "김겨울 업무", audio: folder.appendingPathComponent("전체.m4a"),
-                           createdAt: Date(timeIntervalSince1970: seconds), mainOffset: 0, transcriptOutdated: false)
-        }
-        let previous = recording(a, at: 100), current = recording(b, at: 200)
-        let markdown = """
-        ## 후속 할 일
-        | 작업 | 담당자 | 기한 | 근거 시각 |
-        | --- | --- | --- | --- |
-        | 시연 준비 | 김겨울 | 미정 | [00:00:11] |
-        """
-        try markdown.write(to: a.appendingPathComponent(MeetingDocuments.minutesName), atomically: true, encoding: .utf8)
-        try "시연 일정 변경. winter@example.com".write(to: b.appendingPathComponent(MeetingDocuments.minutesName),
-                                                     atomically: true, encoding: .utf8)
-        try "공유하지 않는 전사".write(to: b.appendingPathComponent(MeetingDocuments.transcriptName), atomically: true, encoding: .utf8)
-        var state = MeetingTaskState()
-        let task = try #require(MeetingSummary(markdown).tasks.first)
-        state.completed.insert(task.id)
-        try state.save(in: a)
-        try MeetingProject.assign("발표", in: a)
-        var options = MeetingPrivacy()
-        options.names = "김겨울"
-        await #expect(throws: RecordingError.self) {
-            try await MeetingComparison.prepare(previous: previous, current: current, rules: options)
-        }
-        try MeetingProject.assign("발표", in: b)
-        let result = try await MeetingComparison.prepare(previous: previous, current: current, rules: options)
-        #expect(result.prompt.contains("완료 표시한 작업\n시연 준비"))
-        #expect(result.prompt.contains("시연 일정 변경"))
-        #expect(result.prompt.contains("참석자 A"))
-        #expect(!result.prompt.contains("공유하지 않는 전사"))
-        #expect(!result.prompt.contains("김겨울"))
-        #expect(!result.prompt.contains("winter@example.com"))
-        #expect(result.prompt.contains("변경된 결정"))
-    }
 }

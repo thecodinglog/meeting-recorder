@@ -112,8 +112,6 @@ struct RecordingStoreTests {
             library.playSample(.init(start: 2, end: 2.8, speaker: "화자", text: "질문"))
             library.playRange(range)
             #expect(library.speakerSample == nil)
-            library.playDiagnostic(at: 2.5)
-            #expect(library.repeatingRange == nil)
             library.pause()
             library.trimStart = 0.3
             library.trimEnd = 0.8
@@ -192,26 +190,19 @@ struct RecordingStoreTests {
         #expect(finished.open(source, duration: library.duration) == 0)
     }
 
-    @Test @MainActor func playbackControlsAndDiagnosticTimesSurviveEdits() async throws {
+    @Test @MainActor func playbackControlsSurviveEdits() async throws {
         let f = try RecordingFixture()
         defer { f.remove() }
-        let quality = RecordingQuality(events: [.init(kind: .gap, microphone: true, start: 2, end: 2.6)],
-                                       interruptions: 1)
-        try quality.save(in: f.folder)
         let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
         await library.refresh()
-        #expect(library.quality == quality)
         library.playbackRate = 1.5
         library.skipSilence = true
         library.togglePlayback()
         #expect(library.isPlaying)
-        library.playDiagnostic(at: 2.5)
-        #expect(library.clock.position == 0.5)
         library.pause()
         library.trimStart = 1
         library.trimEnd = 3
         #expect(await library.trim(includingTracks: false))
-        #expect(library.quality == quality.clipped(from: 1, to: 3))
         #expect(library.playbackRate == 1.5)
         #expect(library.skipSilence)
     }
@@ -747,27 +738,6 @@ extension RecordingStoreTests {
         #expect(stale.isEmpty)
         #expect(FileManager.default.fileExists(atPath: old.audio.path))
         #expect(library.selected?.folderNumber != old.folderNumber)
-    }
-
-    @Test @MainActor func bookmarksPersistAcrossRenameAndBothTrimModes() async throws {
-        let f = try RecordingFixture()
-        defer { f.remove() }
-        let bookmarks = RecordingBookmarks()
-        bookmarks.begin(folder: f.folder, useShortcut: false)
-        bookmarks.add(elapsed: 3)
-        bookmarks.note = "결정 사항"
-        bookmarks.add(elapsed: 12)
-        bookmarks.end()
-        bookmarks.add(elapsed: 13)
-        #expect(try RecordingBookmarks.read(in: f.folder).map(\.time) == [0, 2])
-        let store = f.store
-        let renamed = try await store.rename(f.item(), to: "책갈피 회의")
-        let cut = try await store.trim(renamed, start: 1, end: 3.75, includingTracks: false)
-        #expect(try RecordingBookmarks.read(in: cut.folder).map(\.time) == [1])
-        #expect(RecordingBookmarks.prompt(in: cut.folder) == "[00:00:02] 결정 사항")
-        let cutAgain = try await store.trim(cut, start: 0.5, end: 2.1, includingTracks: true)
-        #expect(try RecordingBookmarks.read(in: cutAgain.folder).map(\.time) == [0.5])
-        #expect(RecordingBookmarks.prompt(in: cutAgain.folder) == "[00:00:00] 결정 사항")
     }
 }
 

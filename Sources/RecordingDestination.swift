@@ -156,8 +156,7 @@ struct RecordingDestination: Sendable {
         }
         let names = try fm.contentsOfDirectory(atPath: working.path).filter { $0 != ".DS_Store" }
         let allowed = Set(["전체.m4a", "마이크.m4a", "시스템.m4a", ".tracks.json", RecordingInfo.fileName,
-                           RecordingBookmarks.fileName, RecordingQuality.fileName, RecordingStore.compactAudioName,
-                           RecordingRanges.fileName, MeetingMemo.fileName, RecordingFavorite.fileName, ".meeting-project.json",
+                           RecordingStore.compactAudioName, RecordingRanges.fileName, RecordingFavorite.fileName,
                            MeetingCaptures.fileName,
                            MeetingTransmissionLog.fileName, QueueReceipt.fileName, RetryTarget.fileName,
                            recording.audio.lastPathComponent] + MeetingDocuments.derivedNames)

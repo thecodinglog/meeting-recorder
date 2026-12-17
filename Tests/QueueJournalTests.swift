@@ -167,30 +167,4 @@ struct QueueJournalTests {
         #expect(try Data(contentsOf: f.snapshot) == snapshot)
         #expect(first.waitingCount == 1)
     }
-
-    @Test func comparisonsReserveWorkerAndCancelOnQuit() async throws {
-        let f = try Fixture()
-        defer { f.remove() }
-        let queue = TranscriptionQueue { $0.source }
-        queue.canReadFolder = { $0 != f.first }
-        #expect(!queue.beginComparison(in: [f.first, f.second]))
-        queue.canReadFolder = nil
-        #expect(queue.beginComparison(in: [f.first, f.second]))
-        #expect(queue.comparisonFolders == [f.first, f.second])
-        #expect(!queue.beginComparison())
-        queue.enqueue([.init(source: f.first)])
-        #expect(queue.waitingCount == 1)
-        #expect(queue.current == nil)
-        queue.endComparison()
-        #expect(queue.comparisonFolders.isEmpty)
-        try await waitUntil { queue.completedCount == 1 }
-        #expect(queue.beginComparison())
-        var cancelled = false
-        queue.cancelComparison = { cancelled = true }
-        #expect(queue.prepareForQuit())
-        #expect(cancelled)
-        queue.endComparison()
-        #expect(!queue.isProcessing)
-        #expect(!queue.beginComparison())
-    }
 }

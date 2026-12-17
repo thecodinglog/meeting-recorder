@@ -88,7 +88,7 @@ enum MeetingDocuments {
     static let minutesName = "회의록.md"
     static let metadataName = ".minutes.json"
     static let derivedNames = [transcriptName, legacyTranscriptName, dataName, speakersName, minutesName, metadataName,
-                               originalTextName, originalDataName, ".meeting-task-state.json", MeetingMinutesHistory.fileName]
+                               originalTextName, originalDataName, MeetingMinutesHistory.fileName]
 
     static func saveTranscript(_ document: TranscriptDocument, in folder: URL, offset: Double = 0) throws -> URL {
         try DocumentTransaction.repair(in: folder)

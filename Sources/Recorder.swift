@@ -113,7 +113,6 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     }
 
     let watcher = MeetingWatcher()
-    let bookmarks = RecordingBookmarks()
     let windowCapture = MeetingWindowCapture()
     private let floatingPanel = RecordingFloatingPanel()
     /// 녹음 중 작은 창을 띄울지 기억한다. 켜 두면 다음 녹음에서도 자동으로 뜬다.
@@ -301,7 +300,6 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
     func hasPendingWork(in folder: URL) -> Bool {
         let path = folder.path
-        if transcriptionQueue.comparisonFolders.contains(folder) { return true }
         if transcriptionQueue.processingFolder?.path == path { return true }
         return transcriptionQueue.items.contains { item in
             item.status.isPending && (item.source.path == path || item.source.path.hasPrefix(path + "/"))
@@ -652,7 +650,6 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             destination = plan
             if plan.protected { message = Self.protectedNotice }
             beginRecordingState(withMicrophone: withMic)
-            bookmarks.begin(folder: sink.folder) { [weak self] in self?.elapsed }
             windowCapture.activeApp = { [weak self] in self?.watcher.activeApp }
             windowCapture.begin(folder: sink.folder) { [weak self] in self?.elapsed }
             updateFloatingPanel()
@@ -680,7 +677,6 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         isSaving = true
         let plan = destination
         destination = nil
-        let withMic = recordingMicrophone
         endRecordingState()
         watcher.recordingStopped()
 
@@ -712,10 +708,6 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         if !tracks.isEmpty, notes.isEmpty {
             do { try sink.completeRecovery(tracks: tracks) }
             catch { notes.append("복구 원본을 보관했습니다: \(error.localizedDescription)") }
-        }
-        if !tracks.isEmpty {
-            do { try sink.qualityReport(withMicrophone: withMic).save(in: sink.folder) }
-            catch { notice.append("녹음 품질 기록을 저장하지 못했습니다.") }
         }
         if let plan, plan.protected {
             if notes.isEmpty {
@@ -782,7 +774,6 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
     private func endRecordingState() {
         isRecording = false
-        bookmarks.end()
         windowCapture.end()
         updateFloatingPanel()
         alerts.end()

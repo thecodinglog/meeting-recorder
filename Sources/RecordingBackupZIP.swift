@@ -10,9 +10,8 @@ struct RecordingBackupZIP {
     private static let invalid = RecordingError.invalid("백업이 손상됐거나 지원하지 않는 ZIP 형식입니다. 백업과 현재 녹음은 유지했습니다.")
     private static let maximum: UInt64 = 32 * 1_024 * 1_024 * 1_024
     private static let blockSize = 128 * 1_024
-    private static let companions = Set([".tracks.json", RecordingInfo.fileName, RecordingBookmarks.fileName,
-                                         RecordingQuality.fileName, RecordingRanges.fileName, MeetingMemo.fileName,
-                                         RecordingFavorite.fileName, ".meeting-project.json", MeetingCaptures.fileName,
+    private static let companions = Set([".tracks.json", RecordingInfo.fileName, RecordingRanges.fileName,
+                                         RecordingFavorite.fileName, MeetingCaptures.fileName,
                                          MeetingTransmissionLog.fileName] + MeetingDocuments.derivedNames)
 
     private struct Member {

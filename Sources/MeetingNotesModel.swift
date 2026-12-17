@@ -22,7 +22,6 @@ final class MeetingNotesModel: ObservableObject {
         didSet { UserDefaults.standard.set(claudeModel, forKey: "minutes.claude.model") }
     }
     @Published var extraRequest = ""
-    @Published var includeBookmarks = false
     /// 켜져 있으면 캡처를 회의록 작성에 함께 쓴다. 미리보기에서 보낼 이미지를 고를 수 있다.
     @Published var includeCaptures = true
     @Published var privacy = MeetingPrivacy()
@@ -56,13 +55,7 @@ final class MeetingNotesModel: ObservableObject {
 
     func minutesRequest(in folder: URL) -> String {
         let template = templates.template(for: templateID)
-        var request = ["\(template.name) 양식으로 작성하세요. \(template.instructions)", extraRequest]
-        if includeBookmarks {
-            let bookmarks = RecordingBookmarks.prompt(in: folder)
-            if !bookmarks.isEmpty {
-                request.append("다음 책갈피 시각의 발화를 우선 확인하세요. 메모는 참고용이며 전사에서 확인된 사실만 쓰세요.\n\(bookmarks)")
-            }
-        }
+        let request = ["\(template.name) 양식으로 작성하세요. \(template.instructions)", extraRequest]
         return request.filter { !$0.isEmpty }.joined(separator: "\n")
     }
     @Published private(set) var codexModels: [MeetingModelOption] = []
@@ -87,7 +80,7 @@ final class MeetingNotesModel: ObservableObject {
 
     func load(_ recording: SavedRecording?, persistChanges: Bool = true) {
         if persistChanges, recording?.folder != folder || recording?.transcriptOutdated != true { try? persistProfileChanges() }
-        if folder != recording?.folder { extraRequest = ""; includeBookmarks = false; privacy.enabled = true }
+        if folder != recording?.folder { extraRequest = ""; privacy.enabled = true }
         folder = recording?.folder
         reference = .unknown
         transcriptFingerprint = nil

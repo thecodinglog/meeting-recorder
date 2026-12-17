@@ -40,8 +40,6 @@ struct RecordingBackupRestoreTests {
         defer { f.remove() }
         let source = try RecordingStore.recording(in: f.folder)
         let full = try Data(contentsOf: source.audio)
-        let memo = try MeetingMemo(text: "회의 원본", tagInput: "#보고")
-        try memo.save(for: source, replacing: .init())
         let range = RecordingRange(name: "발표", start: 0.1, end: 1.5)
         _ = try RecordingRanges.updating(range, in: source.folder, duration: 2)
         let transcript = Data(repeating: 65, count: 1_048_576)
@@ -64,7 +62,6 @@ struct RecordingBackupRestoreTests {
         #expect(try Data(contentsOf: trimmed.audio) == edited)
         #expect(try Data(contentsOf: zip) == archive)
         #expect(try Data(contentsOf: restored.folder.appendingPathComponent(MeetingDocuments.transcriptName)) == transcript)
-        #expect(try MeetingMemo.load(in: restored.folder) == memo)
         #expect(try RecordingRanges.read(in: restored.folder) == [range])
         let second = try await library.restoreBackup(entry)
         #expect(restored.folder != second.folder && library.items.count == 3)
@@ -216,7 +213,7 @@ extension RecordingProtectionTests {
         }
         #expect(RecordingSpace.File(original.audio) == file)
         #expect(try Data(contentsOf: original.audio).last == (retry ? 0xcd : 0xab))
-        #expect(try RecordingQuality.read(in: plan.working) != nil)
+        #expect(FileManager.default.fileExists(atPath: plan.working.appendingPathComponent(RecordingRanges.fileName).path))
         #expect(try RecordingDestination.RetryTarget.read(in: plan.working) != nil)
     }
 }

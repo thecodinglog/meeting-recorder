@@ -71,13 +71,6 @@ actor RecordingSearchIndex {
                   let text = String(data: data, encoding: .utf8) else { return nil }
             return Self(stamp: stamp, field: SearchField(text))
         }
-
-        static func memo(_ stamp: FileStamp?, previous: Self?) -> Self? {
-            guard let stamp else { return nil }
-            if previous?.stamp == stamp { return previous }
-            guard let memo = try? MeetingMemo.load(in: stamp.url.deletingLastPathComponent()), !memo.isEmpty else { return nil }
-            return Self(stamp: stamp, field: SearchField(memo.searchText))
-        }
     }
 
     private struct Entry {
@@ -85,16 +78,14 @@ actor RecordingSearchIndex {
         let name: SearchField
         let transcript: Document?
         let minutes: Document?
-        let memo: Document?
         var needsRefresh = false
         var documentBytes: Int {
-            let documents = (transcript?.stamp.size ?? 0) + (minutes?.stamp.size ?? 0)
-            return documents + (memo?.stamp.size ?? 0)
+            (transcript?.stamp.size ?? 0) + (minutes?.stamp.size ?? 0)
         }
 
         var indexBytes: Int {
             let documents = (transcript?.field.estimatedBytes ?? 0) + (minutes?.field.estimatedBytes ?? 0)
-            return documents + (memo?.field.estimatedBytes ?? 0) + name.estimatedBytes
+            return documents + name.estimatedBytes
         }
 
         init(_ item: SavedRecording, previous: Self?) throws {
@@ -119,8 +110,6 @@ actor RecordingSearchIndex {
                                        previous: previous?.transcript)
             try Task.checkCancellation()
             minutes = Document.load(stamp(MeetingDocuments.minutesName), previous: previous?.minutes)
-            try Task.checkCancellation()
-            memo = Document.memo(stamp(MeetingMemo.fileName), previous: previous?.memo)
         }
     }
 
@@ -227,7 +216,6 @@ actor RecordingSearchIndex {
             var best = 0
             var source = ""
             for (field, label, bonus) in [(Optional(entry.name), "녹음 이름·날짜", 2),
-                                          (entry.memo?.field, "메모·태그", 1),
                                           (entry.minutes?.field, "회의록", 1),
                                           (entry.transcript?.field, "전사", 0)] {
                 guard best < 100 + bonus, let field,

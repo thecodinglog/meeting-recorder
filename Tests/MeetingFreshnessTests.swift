@@ -77,27 +77,4 @@ struct MeetingFreshnessTests {
         #expect(await MeetingMinutesFreshness.check(item) == .unknown)
         #expect(MeetingMinutesFreshness.unknown.warning != nil)
     }
-
-    @Test func comparisonShowsTwoLocalWarningsAndKeepsMemosOutOfThePrompt() async throws {
-        let first = try recording()
-        defer { try? FileManager.default.removeItem(at: first.folder) }
-        let second = try recording()
-        defer { try? FileManager.default.removeItem(at: second.folder) }
-        for item in [first, second] {
-            _ = try transcript("최초 내용", of: item)
-            try MeetingProject.assign("가상 회의", in: item.folder)
-            try MeetingMemo(text: "로컬메모", tagInput: "#개인태그").save(for: item, replacing: MeetingMemo())
-            try await generate(for: item)
-        }
-        _ = try transcript("전사 수정", of: first)
-        let document = try MeetingDocuments.load(in: second.folder, title: second.title)
-        try MeetingDocuments.saveProfiles([SpeakerProfile(id: "화자1", role: "진행")], document: document, in: second.folder)
-        let result = try await MeetingComparison.prepare(previous: first, current: second, rules: MeetingPrivacy())
-        #expect(result.warnings.count == 2)
-        #expect(result.warnings.first?.contains("전사가 변경") == true)
-        #expect(result.warnings.last?.contains("화자 이름") == true)
-        #expect(!result.prompt.contains("로컬메모"))
-        #expect(!result.prompt.contains("개인태그"))
-        #expect(!result.prompt.contains("전사가 변경"))
-    }
 }

@@ -13,10 +13,8 @@ struct TranscriptEditView: View {
     let target: TranscriptEditTarget
     @Environment(\.dismiss) private var dismiss
     @State private var dictionary = CorrectionDictionary()
-    @State private var project = ""
     @State private var source = ""
     @State private var replacement = ""
-    @State private var projectOnly = false
     @State private var text = ""
     @State private var speaker = ""
     @State private var selection: TextSelection?
@@ -63,7 +61,7 @@ struct TranscriptEditView: View {
                     }.buttonStyle(.borderedProminent).disabled(included.isEmpty)
                 } else {
                     Button("교정 미리보기") { previewChanges() }
-                        .buttonStyle(.borderedProminent).disabled(dictionary.applicable(to: project).isEmpty)
+                        .buttonStyle(.borderedProminent).disabled(dictionary.rules.isEmpty)
                 }
             }
         }
@@ -72,8 +70,6 @@ struct TranscriptEditView: View {
         .padding(24).frame(width: 580)
         .onAppear {
             if let segment { text = segment.text; speaker = segment.speaker }
-            do { project = try MeetingProject.load(in: recording.folder) }
-            catch { self.error = error.localizedDescription }
         }
     }
 
@@ -108,14 +104,10 @@ struct TranscriptEditView: View {
                 TextField("바꿀 표현", text: $replacement)
             }.textFieldStyle(.roundedBorder)
             HStack {
-                Picker("범위", selection: $projectOnly) {
-                    Text("전체 공통").tag(false)
-                    if !project.isEmpty { Text("프로젝트 · \(project)").tag(true) }
-                }.frame(maxWidth: 310)
                 Spacer()
                 Button("사전에 등록") {
                     do {
-                        try dictionary.register(source, as: replacement, project: projectOnly ? project : "")
+                        try dictionary.register(source, as: replacement)
                         message = "사전에 등록했습니다. 전사에는 교정 미리보기에서 선택한 항목만 반영합니다."
                         error = nil
                         source = ""
@@ -127,23 +119,21 @@ struct TranscriptEditView: View {
     }
 
     @ViewBuilder private var dictionaryEditor: some View {
-        Text("현재 녹음에 적용할 사전입니다. 같은 표현은 프로젝트 사전을 우선합니다. 표현을 누르면 수정할 수 있습니다.")
+        Text("모든 녹음에 공통으로 적용할 사전입니다. 표현을 누르면 수정할 수 있습니다.")
             .foregroundStyle(.secondary).font(.callout)
         registration
-        let visible = dictionary.rules.filter { $0.project.isEmpty || $0.project == project }
+        let visible = dictionary.rules
         List(visible) { rule in
             HStack {
                 Button {
                     source = rule.source
                     replacement = rule.replacement
-                    projectOnly = !rule.project.isEmpty
                 } label: {
                     HStack {
                         Text(rule.source)
                         Image(systemName: "arrow.right").foregroundStyle(.secondary)
                         Text(rule.replacement).fontWeight(.medium)
                         Spacer()
-                        Text(rule.project.isEmpty ? "전체 공통" : rule.project).foregroundStyle(.secondary)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 Button(role: .destructive) {
@@ -189,7 +179,7 @@ struct TranscriptEditView: View {
         Task(priority: .utility) {
             defer { busy = false }
             do {
-                let updated = try await dictionary.preview(target.document, project: project)
+                let updated = try await dictionary.preview(target.document)
                 included = Set(updated.map(\.id))
                 changes = updated
             } catch { self.error = error.localizedDescription }
@@ -203,9 +193,8 @@ struct TranscriptEditView: View {
             defer { busy = false }
             do {
                 try await library.withTranscriptEdit(recording) {
-                    guard notes.folder == recording.folder,
-                          try MeetingProject.load(in: recording.folder) == project else {
-                        throw RecordingError.invalid("녹음이나 프로젝트가 변경되었습니다. 다시 열어 주세요.")
+                    guard notes.folder == recording.folder else {
+                        throw RecordingError.invalid("녹음이 변경되었습니다. 다시 열어 주세요.")
                     }
                     let file = try await TranscriptEdit.save(changes, document: target.document, profiles: notes.profiles,
                                                              recording: recording)

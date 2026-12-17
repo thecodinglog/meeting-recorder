@@ -121,9 +121,6 @@ final class TranscriptionQueue: ObservableObject {
     @Published private(set) var restoreMessage: String?
     @Published private(set) var persistenceError: String?
     @Published private(set) var preparingForQuit = false
-    @Published private(set) var isComparing = false
-    private(set) var comparisonFolders = Set<URL>()
-    var cancelComparison: (() -> Void)?
     var acceptsWork: Bool { !preparingForQuit && !restoring && (journalDirectory == nil || journal != nil) }
     @Published private(set) var progress = ""
     private var worker: Task<Void, Never>?
@@ -232,28 +229,8 @@ final class TranscriptionQueue: ObservableObject {
         preparingForQuit = true
         memoryRetry?.cancel()
         memoryRetry = nil
-        if isComparing { cancelComparison?() }
         currentTask?.cancel()
         return true
-    }
-
-    func beginComparison(in folders: Set<URL> = []) -> Bool {
-        guard acceptsWork, !isProcessing, pendingCount == 0, !savingRecording, !memoryPressure, !holdRecording,
-              persistenceError == nil, folders.allSatisfy({ canReadFolder?($0) != false }) else { return false }
-        comparisonFolders = folders
-        isComparing = true
-        isProcessing = true
-        return true
-    }
-
-    func endComparison() {
-        guard isComparing else { return }
-        comparisonFolders.removeAll()
-        isComparing = false
-        cancelComparison = nil
-        isProcessing = false
-        if pendingCount == 0 || preparingForQuit { onDrain?() }
-        else { schedule() }
     }
 
     @discardableResult
@@ -402,7 +379,7 @@ final class TranscriptionQueue: ObservableObject {
     }
 
     private func schedule() {
-        guard worker == nil, !isComparing, !preparingForQuit, persistenceError == nil else { return }
+        guard worker == nil, !preparingForQuit, persistenceError == nil else { return }
         let next = items.first(where: { $0.status == .waiting })
         let newHold = next.flatMap { reason(for: $0) }
         if hold != newHold { hold = newHold }
