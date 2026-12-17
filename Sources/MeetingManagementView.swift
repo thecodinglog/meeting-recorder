@@ -1,22 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct MeetingManagementButton: View {
-    @ObservedObject var library: RecordingLibrary
-    let recorder: Recorder
-    let recordings: [SavedRecording]
-    @State private var showing = false
-
-    var body: some View {
-        Button("프로젝트 · 할 일", systemImage: "checklist") { showing = true }
-            .disabled(library.isBusy)
-            .sheet(isPresented: $showing) {
-                MeetingManagementView(library: library, recorder: recorder, targets: Set(recordings.map(\.id)))
-            }
-    }
-}
-
-private struct MeetingManagementView: View {
+struct MeetingManagementView: View {
     private enum Mode { case tasks, projects, search }
     private struct Refresh: Equatable {
         let revision: UUID?
@@ -66,7 +51,10 @@ private struct MeetingManagementView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("프로젝트 · 할 일").font(.title2.bold())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("프로젝트 · 할 일").font(.title2.bold())
+                    Text("모든 녹음의 회의록에서 모은 내용입니다.").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
             }

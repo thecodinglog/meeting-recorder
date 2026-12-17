@@ -23,6 +23,8 @@ final class MeetingNotesModel: ObservableObject {
     }
     @Published var extraRequest = ""
     @Published var includeBookmarks = false
+    /// 켜져 있으면 캡처를 회의록 작성에 함께 쓴다. 미리보기에서 보낼 이미지를 고를 수 있다.
+    @Published var includeCaptures = true
     @Published var privacy = MeetingPrivacy()
     @Published private(set) var templates: MeetingTemplates
     @Published var templateID: String {
@@ -45,6 +47,11 @@ final class MeetingNotesModel: ObservableObject {
     func removeTemplate(_ template: MeetingTemplate) throws {
         try templates.remove(template, preferences: preferences)
         templateID = MeetingTemplates.general.id
+    }
+
+    func suggestedCaptures(in folder: URL) -> [UUID] {
+        guard includeCaptures, let captures = try? MeetingCaptures.read(in: folder) else { return [] }
+        return MeetingCaptures.suggested(captures).map(\.id)
     }
 
     func minutesRequest(in folder: URL) -> String {
@@ -168,6 +175,7 @@ struct MeetingMinutesRequest {
     let provider: MeetingLLMProvider
     let model: String
     let extraRequest: String
+    var captures: [UUID] = []
     var review: MeetingReview? = nil
     var requiresReview: Bool { review != nil }
 
@@ -182,9 +190,10 @@ struct MeetingMinutesRequest {
         let profiles = try MeetingDocuments.readProfiles(for: document, in: folder, transcriptFingerprint: transcript)
         let privacy: MeetingPrivacyStatus = review.map { $0.original == $0.approved ? .reviewed : .masked } ?? .original
         let log = MeetingTransmissionLog(folders: [folder], provider: provider, model: model, privacy: privacy)
+        let images = try MeetingAttachment.load(captures, in: folder)
         let text: String
         if let review {
-            let original = MeetingPayload(document: document, profiles: profiles, request: extraRequest)
+            let original = MeetingPayload(document: document, profiles: profiles, request: extraRequest, images: images)
             let redactor = try MeetingRedactor(review.rules, profiles: profiles)
             let payload = try review.validated(original, using: redactor)
             try Task.checkCancellation()
@@ -194,7 +203,7 @@ struct MeetingMinutesRequest {
                 try await generator(document, profiles, provider, model, extraRequest, progress)
             }
         } else {
-            let payload = MeetingPayload(document: document, profiles: profiles, request: extraRequest)
+            let payload = MeetingPayload(document: document, profiles: profiles, request: extraRequest, images: images)
             text = try await MeetingLLM.generate(payload: payload, log: log, progress: progress)
         }
         try Task.checkCancellation()

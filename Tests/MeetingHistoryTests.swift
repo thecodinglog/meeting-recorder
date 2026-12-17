@@ -100,7 +100,7 @@ struct MeetingHistoryTests {
         let log = MeetingTransmissionLog(folders: [root], provider: .codex, model: "model-a", privacy: .original)
         let job = UUID()
         try await QueueReceipt.$current.withValue(job) {
-            _ = try await MeetingLLM.compose(payload: payload, log: log, progress: { _ in }) { _ in
+            _ = try await MeetingLLM.compose(payload: payload, log: log, progress: { _ in }) { _, _ in
                 let event = try MeetingTransmissionLog.events(in: root).first
                 #expect(event?.outcome == .pending)
                 return "기밀응답"

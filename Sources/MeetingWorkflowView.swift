@@ -44,7 +44,6 @@ struct MeetingWorkflowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            MeetingManagementButton(library: library, recorder: recorder, recordings: [recording])
             VStack(alignment: .leading, spacing: 10) {
                 Label("1. 음성 전사", systemImage: "waveform").font(.headline)
                 Text("선택한 트랙을 이 Mac에서 전사합니다. 다시 전사하면 이 녹음의 전사 문서를 갱신합니다.")
@@ -234,8 +233,11 @@ private struct MeetingGenerationSettings: View {
             TextField("추가 요청 · 예: 일정과 담당자 중심으로 정리", text: $notes.extraRequest, axis: .vertical)
                 .textFieldStyle(.roundedBorder).lineLimit(1...3)
             Toggle("이번 작성에 선택한 녹음의 책갈피 시각과 메모 포함", isOn: $notes.includeBookmarks)
-            Toggle("전송 전 개인정보 가리기와 미리보기", isOn: $notes.privacy.enabled)
-            Text("회의록 작성 시 전사, 화자 정보, 템플릿과 추가 요청을 선택한 AI로 보냅니다. 위 옵션을 켜면 책갈피 메모도 함께 보냅니다.")
+            Toggle("화면 캡처를 AI에 함께 보내 회의록에 반영", isOn: $notes.includeCaptures)
+                .help("캡처한 슬라이드와 화면의 용어·수치로 회의록을 보완합니다. 캡처가 없으면 적용되지 않습니다.")
+            Toggle("AI에 보내기 전에 개인정보를 가리고 내용 확인", isOn: $notes.privacy.enabled)
+                .help("전화번호·이름 등을 가린 사본을 먼저 보여 주고, 확인한 내용만 보냅니다.")
+            Text("회의록 작성 시 전사, 화자 정보, 템플릿과 추가 요청을 선택한 AI(\(notes.provider.title))로 보냅니다. 책갈피 메모와 화면 캡처는 각 옵션을 켠 경우에만 보냅니다.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
@@ -254,7 +256,6 @@ struct BatchRecordingWorkflow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("녹음 \(recordings.count)개 선택").font(.title2.bold())
-            MeetingManagementButton(library: recorder.library, recorder: recorder, recordings: recordings)
             TranscriptionTrackPicker(selection: $track, folders: recordings.map(\.folder))
             SpeakerOptions(maxSpeakers: $maxSpeakers)
             Button("선택한 녹음 전사 시작") {

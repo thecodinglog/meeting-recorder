@@ -128,6 +128,7 @@ enum RecordingImport {
                 let file = source.appendingPathComponent(name)
                 if fm.fileExists(atPath: file.path) { try fm.copyItem(at: file, to: stage.appendingPathComponent(name)) }
             }
+            try MeetingCaptures.copy(from: source, to: stage)
             let info = RecordingInfo(title: original.title, audioFile: original.audio.lastPathComponent,
                                      createdAt: Date(), mainOffset: original.mainOffset,
                                      transcriptOutdated: original.transcriptOutdated, editID: original.editID)

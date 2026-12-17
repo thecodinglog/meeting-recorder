@@ -90,7 +90,7 @@ struct RecordingQualityMeter {
     mutating func observe(microphone: Bool, start: Double, duration: Double, level: Float, muted: Bool) {
         guard start.isFinite, duration.isFinite, duration > 0 else { return }
         if microphone { mic.observe(true, start, duration, !muted && level == 0) }
-        else { system.observe(false, start, duration, level == 0) }
+        else { system.observe(false, start, duration, !muted && level == 0) }
     }
 
     func report(withMicrophone: Bool) -> RecordingQuality {

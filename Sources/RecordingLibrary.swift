@@ -83,6 +83,7 @@ final class RecordingLibrary: ObservableObject {
     @Published var skipSilence = false
     private var silence = PlaybackSilence()
     @Published private(set) var bookmarks: [RecordingBookmark] = []
+    @Published private(set) var captures: [MeetingCapture] = []
     @Published private(set) var ranges: [RecordingRange] = []
     @Published private(set) var repeatingRange: RecordingRange?
     @Published private(set) var isLoadingWaveform = false
@@ -249,6 +250,7 @@ final class RecordingLibrary: ObservableObject {
         selected = item
         name = item.title
         bookmarks = (try? RecordingBookmarks.read(in: item.folder)) ?? []
+        captures = (try? MeetingCaptures.read(in: item.folder)) ?? []
         quality = try? RecordingQuality.read(in: item.folder)
         isLoading = true
         message = nil
@@ -542,6 +544,20 @@ final class RecordingLibrary: ObservableObject {
         } catch { message = error.localizedDescription }
     }
 
+    /// 이미지는 휴지통으로 옮긴 뒤 목록에서 뺀다.
+    func removeCapture(_ capture: MeetingCapture) {
+        guard let selected, canModify(selected), !isBusy, !isLoading else { return }
+        do {
+            let file = selected.folder.appendingPathComponent(capture.file)
+            if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.trashItem(at: file, resultingItemURL: nil)
+            }
+            let updated = try MeetingCaptures.read(in: selected.folder).filter { $0.id != capture.id }
+            try MeetingCaptures.save(updated, in: selected.folder)
+            captures = updated
+        } catch { message = "캡처를 삭제하지 못했습니다. \(error.localizedDescription)" }
+    }
+
     func exportClip(to destination: URL) async -> Bool {
         guard let selected, canModify(selected), !isBusy, canTrim else { return false }
         pause()
@@ -798,6 +814,7 @@ final class RecordingLibrary: ObservableObject {
         silence = PlaybackSilence()
         quality = nil
         bookmarks = []
+        captures = []
         ranges = []
         isLoadingWaveform = false
         if let observer { player?.removeTimeObserver(observer) }

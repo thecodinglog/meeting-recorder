@@ -110,14 +110,16 @@ struct MeetingRedactor {
     }
 }
 
-/// 외부 AI에 전달할 수 있는 사용자 데이터를 이 네 필드로 한정한다.
+/// 외부 AI에 전달할 수 있는 사용자 데이터를 이 다섯 필드로 한정한다. 이미지에는 가림 규칙을 적용할 수 없다.
 struct MeetingPayload: Equatable, Sendable {
     let title: String
     let request: String
     let roster: String
     let transcript: String
+    let images: [MeetingAttachment]
 
-    init(document: TranscriptDocument, profiles: [SpeakerProfile], request: String) {
+    init(document: TranscriptDocument, profiles: [SpeakerProfile], request: String, images: [MeetingAttachment] = []) {
+        self.images = images
         self.title = document.title
         self.request = request
         self.roster = profiles.map { "\($0.id) = \($0.displayName), 역할: \($0.role.isEmpty ? "미확인" : $0.role)" }
@@ -126,6 +128,7 @@ struct MeetingPayload: Equatable, Sendable {
     }
 
     private init(masking input: Self, using redactor: MeetingRedactor) throws {
+        images = input.images
         title = try redactor.apply(input.title)
         request = try redactor.apply(input.request)
         roster = try redactor.apply(input.roster)
@@ -135,7 +138,9 @@ struct MeetingPayload: Equatable, Sendable {
     func masked(using redactor: MeetingRedactor) throws -> Self { try Self(masking: self, using: redactor) }
 
     var preview: String {
-        ["회의 제목", title, "작성 지침과 추가 요청", request, "화자 정보", roster, "전사", transcript].joined(separator: "\n\n")
+        ["회의 제목", title, "작성 지침과 추가 요청", request, "화자 정보", roster]
+            .joined(separator: "\n\n") + (images.isEmpty ? "" : "\n\n화면 캡처 \(images.count)장 · 이미지 파일을 함께 전송\n\n" +
+                images.map { "[\($0.label)]" }.joined(separator: " ")) + "\n\n전사\n\n" + transcript
     }
 
     func previewPages() async -> [String] { MeetingLLM.chunks(preview, limit: 6_000) }
@@ -145,6 +150,10 @@ struct MeetingPayload: Equatable, Sendable {
         for field in [title, request, roster, transcript] {
             digest.update(data: Data("\(field.utf8.count)\n".utf8))
             digest.update(data: Data(field.utf8))
+        }
+        for image in images {
+            digest.update(data: Data("\(image.label)\n".utf8))
+            digest.update(data: image.digest)
         }
         return Data(digest.finalize())
     }
@@ -162,7 +171,8 @@ struct MeetingReview: Sendable {
         let document = try MeetingDocuments.load(in: folder, title: request.title)
         guard !document.segments.isEmpty else { throw RecordingError.invalid("전사에 발화가 없습니다.") }
         let profiles = try MeetingDocuments.readProfiles(for: document, in: folder, transcriptFingerprint: nil)
-        let input = MeetingPayload(document: document, profiles: profiles, request: request.extraRequest)
+        let input = MeetingPayload(document: document, profiles: profiles, request: request.extraRequest,
+                                   images: try MeetingAttachment.load(request.captures, in: folder))
         let masked = try input.masked(using: MeetingRedactor(rules, profiles: profiles))
         var ready = request
         ready.review = MeetingReview(rules: rules, original: input.fingerprint, approved: masked.fingerprint)

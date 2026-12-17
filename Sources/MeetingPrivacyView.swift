@@ -69,6 +69,10 @@ struct MeetingMinutesButton: View {
         recordings.filter { $0.transcriptOutdated || recorder.library.transcriptByFolder[$0.folder] == nil }
     }
 
+    private var captureCount: Int {
+        recordings.reduce(0) { $0 + notes.suggestedCaptures(in: $1.folder).count }
+    }
+
     var body: some View {
         let needsTranscript = notes.privacy.enabled && !missing.isEmpty
         let title = needsTranscript ? "미리보기용 전사 시작" : notes.privacy.enabled ? "전송 내용 미리보기…" : "원문으로 회의록 작성…"
@@ -101,13 +105,13 @@ struct MeetingMinutesButton: View {
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("녹음 \(recordings.count)개의 제목, 전사, 화자 정보와 작성 요청이 전송됩니다. 전사가 없으면 먼저 전사합니다.")
+            Text("녹음 \(recordings.count)개의 제목, 전사, 화자 정보와 작성 요청\(warning && captureCount > 0 ? ", 화면 캡처 \(captureCount)장" : "")을 전송합니다. 전사가 없으면 먼저 전사합니다.")
         }
         if let error { Text(error).foregroundStyle(.red).font(.caption) }
     }
 }
 
-private struct MeetingReviewSheet: View {
+struct MeetingReviewSheet: View {
     @ObservedObject var recorder: Recorder
     @ObservedObject var notes: MeetingNotesModel
     let recordings: [SavedRecording]
@@ -115,6 +119,9 @@ private struct MeetingReviewSheet: View {
     @Environment(\.openWindow) private var openWindow
     @State private var index = 0
     @State private var rules = MeetingPrivacy()
+    @State private var captures: [MeetingCapture] = []
+    @State private var chosen = Set<UUID>()
+    @State private var captureFolder: URL?
     @State private var reviewed: [URL: MeetingMinutesRequest] = [:]
     @State private var ready: MeetingMinutesRequest?
     @State private var pages: [String] = []
@@ -130,6 +137,9 @@ private struct MeetingReviewSheet: View {
                 Text("\(notes.provider.title) · 녹음 \(index + 1) / \(recordings.count)").foregroundStyle(.secondary)
             }
             MeetingPrivacyControls(rules: $rules)
+            if !captures.isEmpty, captureFolder == recordings[index].folder {
+                MeetingCapturePicker(folder: recordings[index].folder, captures: captures, selection: $chosen).disabled(loading)
+            }
             if !pages.isEmpty {
                 MeetingPreviewPages(pages: pages).id(revision)
             } else {
@@ -151,7 +161,7 @@ private struct MeetingReviewSheet: View {
                 }
                 let last = index == recordings.count - 1
                 Button(last ? "확인한 사본으로 회의록 작성" : "확인 후 다음 녹음") {
-                    guard let ready, ready.review?.rules == rules else { return }
+                    guard let ready, ready.review?.rules == rules, Set(ready.captures) == chosen else { return }
                     reviewed[recordings[index].folder] = ready
                     if !last { index += 1; refresh(); return }
                     guard reviewed.count == recordings.count else { return }
@@ -164,10 +174,16 @@ private struct MeetingReviewSheet: View {
                               (last && notes.selectedStatus?.ready != true))
             }
         }
-        .padding(22).frame(minWidth: 700, idealWidth: 780, minHeight: 560, idealHeight: 650)
+        .padding(22).frame(minWidth: 700, idealWidth: 780, minHeight: captures.isEmpty ? 560 : 680, idealHeight: captures.isEmpty ? 650 : 780)
         .onChange(of: rules) { _, _ in
             pages = []
             ready = nil
+            error = nil
+        }
+        .onChange(of: chosen) { _, updated in
+            guard let ready, Set(ready.captures) != updated else { return }
+            pages = []
+            self.ready = nil
             error = nil
         }
         .task(id: revision) { await load() }
@@ -183,13 +199,20 @@ private struct MeetingReviewSheet: View {
 
     private func load() async {
         let recording = recordings[index], options = rules
+        if captureFolder != recording.folder {
+            captures = (try? MeetingCaptures.read(in: recording.folder)) ?? []
+            chosen = Set(notes.suggestedCaptures(in: recording.folder))
+            captureFolder = recording.folder
+        }
+        let selection = chosen
         let request = MeetingMinutesRequest(title: recording.title, provider: notes.provider, model: notes.model,
-                                            extraRequest: notes.minutesRequest(in: recording.folder))
+                                            extraRequest: notes.minutesRequest(in: recording.folder),
+                                            captures: captures.map(\.id).filter(selection.contains))
         do {
             let result = try await MeetingReview.prepare(request, in: recording.folder, rules: options)
             let preview = await result.payload.previewPages()
             try Task.checkCancellation()
-            if rules == options {
+            if rules == options, chosen == selection {
                 ready = result.request
                 pages = preview
             }

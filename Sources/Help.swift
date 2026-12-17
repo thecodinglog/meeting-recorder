@@ -57,6 +57,16 @@ enum HelpSnapshot {
                                              in: demoFolder, duration: 72)
             try? JSONEncoder().encode(MeetingMemo(text: "다음 주에 예산안 검토", tagInput: "신사업 주간회의"))
                 .write(to: demoFolder.appendingPathComponent(MeetingMemo.fileName))
+            for (index, title) in ["다음 주 일정", "예산안 검토 항목", "담당자별 준비 자료"].enumerated() {
+                let slide = VStack(alignment: .leading, spacing: 26) {
+                    Text(title).font(.system(size: 54, weight: .bold))
+                    ForEach(1..<4) { Text("\($0). 검토 항목 \($0)").font(.system(size: 30)) }
+                }
+                .padding(60).frame(width: 1_280, height: 720, alignment: .topLeading)
+                .background(Color.white).foregroundStyle(Color(red: 0.1, green: 0.2, blue: 0.4))
+                guard let image = ImageRenderer(content: slide).cgImage, let picture = try? MeetingCaptureImage.optimize(image) else { continue }
+                _ = try? MeetingCaptures.add(picture, time: [12, 24.8, 47][index], date: Date().addingTimeInterval(Double(index * 20)), in: demoFolder)
+            }
             let unfinished = demo.appendingPathComponent("복구 대기 중인 회의", isDirectory: true)
                 .appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
             try? FileManager.default.createDirectory(at: unfinished, withIntermediateDirectories: true)
@@ -72,6 +82,9 @@ enum HelpSnapshot {
                 pages.append(("statistics", AnyView(stats.padding(20).frame(width: 660, height: 380)
                     .background(Color(nsColor: .windowBackgroundColor))),
                               CGSize(width: 660, height: 380)))
+                pages.append(("review", AnyView(MeetingReviewSheet(recorder: idle, notes: idle.notes, recordings: [selected])
+                    .background(Color(nsColor: .windowBackgroundColor))),
+                              CGSize(width: 780, height: 780)))
             }
             if ProcessInfo.processInfo.environment["MR_SNAPSHOT_PAGES"]?.split(separator: ",").contains("backups") == true {
                 let backups = RecordingBackups(folder: demo.appendingPathComponent("백업", isDirectory: true))
@@ -90,6 +103,11 @@ enum HelpSnapshot {
             let recording = Recorder()
             recording.previewRecordingState()
             recording.watcher.previewActiveApp("Microsoft Teams")
+            recording.windowCapture.previewState(target: "주간 회의 | Microsoft Teams", count: 3)
+            pages.append(("floating", AnyView(RecordingFloatingView(recorder: recording, capture: recording.windowCapture,
+                bookmarks: recording.bookmarks).padding(20)), CGSize(width: 292, height: 190)))
+            let empty = Recorder(baseFolder: demo.appendingPathComponent("빈 폴더", isDirectory: true))
+            pages.append(("recovery-empty", AnyView(RecordingRecoveryView(recorder: empty, library: empty.library)), CGSize(width: 650, height: 480)))
             pages.append(("panel-recording", AnyView(snapshotPanel(recording)), CGSize(width: 340, height: 860)))
 
             for (id, view, size) in pages {
@@ -297,6 +315,7 @@ enum HelpContent {
                 "저장 중: 모래시계",
                 "음성 전사 중: 말풍선",
                 "마이크를 함께 녹음할 때 패널의 **내 마이크** 스위치를 끄면 그때부터 회의 소리만 저장합니다. 다시 켜면 내 목소리도 이어서 녹음합니다. 다음 녹음은 설정에서 선택한 값으로 시작합니다.",
+                "**회의 소리** 스위치를 끄면 그때부터 상대방 소리를 무음으로 저장합니다. 녹음 시간은 계속 흐르며 끈 구간의 소리는 나중에 되살릴 수 없습니다. 다음 녹음은 항상 켜진 상태로 시작합니다.",
             ]),
             .heading("알아 둘 점"),
             .bullets([
@@ -349,7 +368,8 @@ enum HelpContent {
             .text("처음 **녹음 시작**을 누르면 macOS가 세 가지를 묻습니다. 모두 **허용**해야 합니다."),
             .bullets([
                 "**마이크** — 내 목소리 녹음",
-                "**시스템 오디오 녹음** — 회의·전화 앱의 상대방 소리 녹음. 화면은 녹화하지 않습니다.",
+                "**시스템 오디오 녹음** — 회의·전화 앱의 상대방 소리 녹음. 화면 영상은 녹화하지 않습니다.",
+                "**화면 녹화** — 창 캡처를 쓸 때만 필요할 수 있습니다. **회의 창 자동 인식**을 켜면 반드시 필요합니다. macOS가 물으면 허용하고 앱을 다시 실행하세요.",
                 "**문서 폴더 접근** — ~/Documents/회의녹음에 저장",
             ]),
             .text("시스템 오디오 권한은 허용한 뒤 앱을 **다시 실행**해야 적용되는 경우가 많습니다."),
@@ -390,6 +410,14 @@ enum HelpContent {
             .text("**회의 통계**에서 2초 이상 조용한 구간의 합계와 비율을 확인하세요. 전사가 있으면 화자별 발언 시간과 비율도 표시합니다. 동시에 말한 구간은 각 화자의 발언 시간에 포함됩니다."),
             .text("**녹음 메모 · 태그**를 추가하면 녹음 목록과 프로젝트에서 검색할 수 있습니다. 녹음 메모와 태그는 녹음 폴더에 저장하며 AI에 보내지 않습니다."),
             .text("녹음 중 패널에서 **책갈피**를 누르거나 ⌥⌘B를 누르면 10초 전 위치가 저장됩니다. 녹음 목록의 **책갈피**에서 해당 위치로 이동하거나 메모를 수정하세요. 재생 중에는 현재 위치에 추가할 수 있습니다."),
+            .heading("화면 캡처와 작은 창"),
+            .bullets([
+                "녹음 중 **창 선택…**으로 회의 창을 고른 뒤 **화면 캡처**나 \(MeetingWindowCapture.shortcutLabel)를 누르면 그 창만 이미지로 저장합니다. 창을 고르지 않고 누르면 선택기가 열리고, 고르는 즉시 캡처합니다.",
+                "파일 이름은 **캡처 2026-12-17 14.32.05.png**처럼 캡처한 시각입니다. 녹음 폴더에 저장하며 녹음마다 \(MeetingCaptures.limit)장까지 보관합니다.",
+                "글자가 읽히도록 긴 변을 \(MeetingCaptureImage.maxEdge)픽셀 이내로 줄입니다. 슬라이드처럼 글자가 많은 화면은 PNG, 사진이나 영상이 많은 화면은 JPEG로 저장합니다.",
+                "녹음 목록의 파형에서 카메라 표시를 누르거나 **화면 캡처** 목록에서 이미지를 누르면 캡처한 시점으로 이동하고 크게 보여 줍니다.",
+                "**작은 창 항상 위에 표시**를 켜면 녹음 상태, 소리 스위치, 책갈피와 캡처 버튼이 다른 앱 위에 뜹니다. 화면 전체를 공유하면 상대에게도 보일 수 있으니 창만 공유하거나 작은 창을 닫으세요.",
+            ]),
             .text("녹음 전 메뉴에서 녹음 가능 시간을 확인하세요. **설정 → 녹음 이상 알림**은 무음, 장치 변경과 남은 시간 30분·10분·5분·2분 미만을 알립니다. **저전력 작업 모드**에서 녹음 중 새 작업과 배터리 사용 중 자동 전사를 보류할 수 있습니다. 앱 사용량은 **지금 측정**, 작업별 사용량은 **작업 큐**에서 확인하세요."),
             .text("**지금 측정**은 앱 본체와 외부 작업의 합계를 함께 보여 줍니다. 합산 한도를 넘으면 사용량이 가장 큰 외부 작업을 중단합니다. 메모리가 부족하면 검색과 파형 분석을 보류하고 표시 중인 녹음의 재생과 녹음은 계속합니다."),
             .text("직접 고른 음성·영상 파일과 외부 녹음 폴더는 앱 저장 폴더로 가져와 녹음 목록에 표시합니다. 전사는 해당 녹음 폴더의 **전사.txt**에 저장하며, 화자를 확인한 뒤 **회의록 작성**으로 이어갈 수 있습니다. 선택한 원본은 유지합니다."),
@@ -433,12 +461,13 @@ enum HelpContent {
             .text("음성 전사와 회의록 작성은 별도 단계입니다. 녹음 목록에서 전사를 만든 뒤 화자 이름·역할을 입력하고 Codex 또는 Claude를 선택하세요."),
             .text("회의록을 작성한 뒤 전사나 화자 정보가 바뀌면 변경 상태를 표시합니다. 내보내기와 비교 전에는 변경 여부를 확인하세요. 이전 화자 이름이 남아 있다면 비교 전에 가릴 표현에 추가하세요."),
             .text("일반·주간 회의, 고객 미팅, 전화 통화, 면접, 강의 양식을 선택하거나 직접 템플릿을 만드세요. 책갈피 시각과 메모는 이번 작성에 포함할 때만 선택한 AI로 보냅니다."),
-            .text("**프로젝트 · 할 일**에서 선택한 녹음을 프로젝트로 묶고 결정사항과 담당자별 할 일을 모아볼 수 있습니다. **미리 알림…**을 선택하고 확인하면 해당 항목을 미리 알림의 기본 목록에 복사합니다."),
+            .text("녹음 목록 위쪽의 **프로젝트 · 할 일**에서 선택한 녹음을 프로젝트로 묶고 결정사항과 담당자별 할 일을 모아볼 수 있습니다. **미리 알림…**을 선택하고 확인하면 해당 항목을 미리 알림의 기본 목록에 복사합니다."),
             .bullets([
                 "화자 왼쪽 재생 버튼으로 발화 8초를 듣고 이름·역할을 확인합니다. 모르면 비워 두어도 됩니다.",
                 "설치된 공식 CLI의 기존 ChatGPT·Claude 구독 로그인을 사용합니다. 연결 상태는 화면에서 확인하고 새로 고칠 수 있습니다.",
                 "모델 목록에서 바로 선택하세요. 기본 모델(자동)이나 직접 입력도 사용할 수 있고, 추가 정리 요청을 입력할 수 있습니다.",
                 "**전송 내용 미리보기**에서 전화번호, 이메일, 화자 이름 등 가릴 항목을 고르세요. 고객사와 빠진 이름은 직접 입력하세요. 사본을 확인하면 선택한 AI에 보내고 결과를 회의록.md에 저장합니다. 가림을 끄고 원문 전송을 확인하면 원문이 전달됩니다.",
+                "**화면 캡처를 AI에 함께 보내 회의록에 반영**(기본 켜짐)을 켜 두면 캡처를 한 번에 \(MeetingCaptures.sendLimit)장까지 함께 보냅니다. 이미지 안의 이름과 숫자는 자동으로 가려지지 않으므로 미리보기에서 보낼 캡처만 남기세요.",
                 "**프로젝트 · 할 일**에서 프로젝트를 고르고 **이전 회의와 비교**를 누르세요. 두 회의록의 전송 내용을 확인하면 완료한 일, 진행 중인 일, 바뀐 결정과 다음에 확인할 사항을 정리합니다.",
                 "**프로젝트 · 할 일 → 통합 검색**에서 프로젝트와 검색 범위를 선택한 뒤 Return을 누르세요. 녹음 제목, 결정 사항, 할 일, 회의록, 전사를 검색할 수 있습니다.",
                 "**회의록 버전 관리**에서 이전 회의록과 달라진 줄을 확인하고 원하는 버전을 복원합니다. 이전 버전은 최대 10개, 합계 4 MiB까지 저장합니다.",
@@ -526,7 +555,7 @@ enum HelpContent {
                 "녹음하기 전에 참석자에게 동의를 받으세요.",
                 "일반 회의 감지는 녹음을 **제안**합니다. 별도 옵션인 **전화 통화 감지 시 바로 녹음**을 켜면 확인 없이 시작합니다(기본 켜짐).",
                 "회의 감지는 어떤 앱이 마이크를 쓰는지만 확인하며 소리를 듣지 않습니다.",
-                "녹음과 전사는 선택한 저장 위치에 보관합니다. AI 회의록 작성과 비교를 요청하면 확인한 자료가 선택한 Codex·Claude로 전달됩니다. 클라우드 동기화 폴더를 선택하면 해당 서비스가 동기화할 수 있습니다.",
+                "녹음과 전사는 선택한 저장 위치에 보관합니다. AI 회의록 작성과 비교를 요청하면 확인한 자료(화면 캡처 포함)가 선택한 Codex·Claude로 전달됩니다. 클라우드 동기화 폴더를 선택하면 해당 서비스가 동기화할 수 있습니다.",
                 "회사 보안 정책상 녹음이 제한된 회의인지 확인하세요.",
             ]),
         ]),

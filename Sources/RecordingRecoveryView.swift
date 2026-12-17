@@ -39,6 +39,7 @@ struct RecordingRecoveryView: View {
                 ContentUnavailableView(loading ? "녹음을 확인하고 있습니다" : "복구 대기 중인 녹음이 없습니다",
                     systemImage: loading ? "waveform" : "tray",
                     description: Text("이전에 사용한 디스크를 연결하면 목록을 다시 확인합니다."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 12) {
@@ -47,7 +48,7 @@ struct RecordingRecoveryView: View {
                 }
             }
         }
-        .padding(22).frame(width: 650, height: 480)
+        .padding(22).frame(width: 650, height: 480, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         .interactiveDismissDisabled(current != nil)
         .task(id: refresh, priority: .utility) {

@@ -59,7 +59,7 @@ struct MeetingPrivacyTests {
         let parts = MeetingLLM.chunks(verified.transcript)
         try #require(parts.count == 2)
         var calls = [String]()
-        _ = try await MeetingLLM.compose(payload: verified, redactor: redactor, progress: { _ in }) { prompt in
+        _ = try await MeetingLLM.compose(payload: verified, redactor: redactor, progress: { _ in }) { prompt, _ in
             calls.append(prompt)
             return "검토한 요약 \(calls.count) x@example.com"
         }

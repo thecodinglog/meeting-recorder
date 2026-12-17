@@ -158,12 +158,14 @@ struct RecordingDestination: Sendable {
         let allowed = Set(["전체.m4a", "마이크.m4a", "시스템.m4a", ".tracks.json", RecordingInfo.fileName,
                            RecordingBookmarks.fileName, RecordingQuality.fileName, RecordingStore.compactAudioName,
                            RecordingRanges.fileName, MeetingMemo.fileName, RecordingFavorite.fileName, ".meeting-project.json",
+                           MeetingCaptures.fileName,
                            MeetingTransmissionLog.fileName, QueueReceipt.fileName, RetryTarget.fileName,
                            recording.audio.lastPathComponent] + MeetingDocuments.derivedNames)
         guard recording.audio.pathExtension.lowercased() == "m4a",
               !recording.audio.lastPathComponent.hasPrefix("."),
               !RecordingStore.trackNames.contains(recording.audio.lastPathComponent),
-              names.contains(recording.audio.lastPathComponent), Set(names).isSubset(of: allowed) else {
+              names.contains(recording.audio.lastPathComponent),
+              names.allSatisfy({ allowed.contains($0) || MeetingCaptures.isCaptureFile($0) }) else {
             throw RecordingError.invalid("전체 녹음과 폴더 안의 추가 파일을 확인하세요. Mac에 원본을 보관했습니다.")
         }
         guard !fm.fileExists(atPath: destination.path) else {

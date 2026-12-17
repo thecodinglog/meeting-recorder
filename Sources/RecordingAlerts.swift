@@ -23,12 +23,15 @@ struct RecordingAlertState {
         active.remove(.microphone)
     }
 
-    mutating func observe(now: TimeInterval, system: Float, microphone: Float, micEnabled: Bool) -> [Kind] {
+    mutating func resetSystem(now: TimeInterval) {
+        systemLastSound = now
+        active.remove(.system)
+    }
+
+    mutating func observe(now: TimeInterval, system: Float, microphone: Float, micEnabled: Bool,
+                          systemEnabled: Bool = true) -> [Kind] {
         if microphone > 0 || !micEnabled { resetMicrophone(now: now) }
-        if system > 0 {
-            systemLastSound = now
-            active.remove(.system)
-        }
+        if system > 0 || !systemEnabled { resetSystem(now: now) }
         var events: [Kind] = []
         if micEnabled, now - micLastSound >= 30, mark(.microphone) { events.append(.microphone) }
         if now - systemLastSound >= 60, mark(.system) { events.append(.system) }
@@ -144,16 +147,21 @@ final class RecordingAlertMonitor: ObservableObject {
         updateSilenceMessage()
     }
 
+    func resetSystem() {
+        state.resetSystem(now: ProcessInfo.processInfo.systemUptime)
+        updateSilenceMessage()
+    }
+
     func resetSilence() {
         _ = state.observe(now: ProcessInfo.processInfo.systemUptime, system: 1, microphone: 1, micEnabled: false)
         silenceMessage = nil
     }
 
-    func observe(system: Float, microphone: Float, micEnabled: Bool) {
+    func observe(system: Float, microphone: Float, micEnabled: Bool, systemEnabled: Bool) {
         guard folder != nil else { return }
         if silenceEnabled {
             let new = state.observe(now: ProcessInfo.processInfo.systemUptime, system: system,
-                                    microphone: microphone, micEnabled: micEnabled)
+                                    microphone: microphone, micEnabled: micEnabled, systemEnabled: systemEnabled)
             updateSilenceMessage()
             if !new.isEmpty, let silenceMessage { panel.show(silenceMessage) }
         }

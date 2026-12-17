@@ -41,6 +41,8 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     @Published private(set) var recordingMicrophone = false
     @Published private(set) var microphoneMuted = false
     var microphoneIncluded: Bool { recordingMicrophone && !microphoneMuted }
+    @Published private(set) var systemMuted = false
+    var systemIncluded: Bool { !systemMuted }
     @Published private(set) var lastTranscript: URL?
     /// 경과 시간·소리 크기는 meter가 발행한다. 화면에 계속 갱신해 보여 줄 뷰는 meter를 관찰한다.
     let meter = RecordingMeter()
@@ -112,6 +114,15 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
     let watcher = MeetingWatcher()
     let bookmarks = RecordingBookmarks()
+    let windowCapture = MeetingWindowCapture()
+    private let floatingPanel = RecordingFloatingPanel()
+    /// 녹음 중 작은 창을 띄울지 기억한다. 켜 두면 다음 녹음에서도 자동으로 뜬다.
+    @Published var showsFloatingPanel = UserDefaults.standard.bool(forKey: "floatingPanel") {
+        didSet {
+            UserDefaults.standard.set(showsFloatingPanel, forKey: "floatingPanel")
+            updateFloatingPanel()
+        }
+    }
     let alerts = RecordingAlertMonitor()
     private var resources: ResourceMonitor?
     let notes = MeetingNotesModel()
@@ -363,7 +374,8 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
                 requests.append(transcriptionRequest(recording.folder, track: track, maxSpeakers: maxSpeakers))
             }
             let minutes = MeetingMinutesRequest(title: recording.title, provider: notes.provider,
-                model: notes.model, extraRequest: notes.minutesRequest(in: recording.folder))
+                model: notes.model, extraRequest: notes.minutesRequest(in: recording.folder),
+                captures: notes.suggestedCaptures(in: recording.folder))
             requests.append(.init(source: recording.folder, minutes: minutes))
         }
         let added = transcriptionQueue.enqueue(requests)
@@ -461,6 +473,17 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         iconMicPeak = 0
         meter.micLevel = 0
         menuBarMeter.value.micLevel = 0
+    }
+
+    func setSystemIncluded(_ included: Bool) {
+        guard isRecording, !isStopping, included != systemIncluded else { return }
+        sink?.setSystemMuted(!included)
+        systemMuted = !included
+        alerts.resetSystem()
+        rawSystemLevel = 0
+        iconSystemPeak = 0
+        meter.systemLevel = 0
+        menuBarMeter.value.systemLevel = 0
     }
 
     func togglePause() {
@@ -630,6 +653,9 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             if plan.protected { message = Self.protectedNotice }
             beginRecordingState(withMicrophone: withMic)
             bookmarks.begin(folder: sink.folder) { [weak self] in self?.elapsed }
+            windowCapture.activeApp = { [weak self] in self?.watcher.activeApp }
+            windowCapture.begin(folder: sink.folder) { [weak self] in self?.elapsed }
+            updateFloatingPanel()
             if !LaunchMode.isCheck { alerts.begin(folder: sink.folder, withMicrophone: withMic) }
         } catch {
             library.activeRecordingFolder = nil
@@ -739,6 +765,11 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         startMeterTimer()
     }
 
+    private func updateFloatingPanel() {
+        if isRecording, showsFloatingPanel, !LaunchMode.isCheck { floatingPanel.show(self) }
+        else { floatingPanel.hide() }
+    }
+
     private func startMeterTimer() {
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -752,10 +783,13 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     private func endRecordingState() {
         isRecording = false
         bookmarks.end()
+        windowCapture.end()
+        updateFloatingPanel()
         alerts.end()
         updateResourceHolds()
         recordingMicrophone = false
         microphoneMuted = false
+        systemMuted = false
         timer?.invalidate()
         timer = nil
         startedAt = nil
@@ -805,7 +839,8 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
 
         // 메뉴바 아이콘은 초가 바뀔 때만, 그 사이 가장 컸던 소리로 한 번에 갱신한다.
         if secondChanged {
-            alerts.observe(system: iconSystemPeak, microphone: iconMicPeak, micEnabled: microphoneIncluded)
+            alerts.observe(system: iconSystemPeak, microphone: iconMicPeak, micEnabled: microphoneIncluded,
+                           systemEnabled: systemIncluded)
             menuBarMeter.value = .init(
                 elapsedText: text,
                 systemLevel: (iconSystemPeak * 8).rounded() / 8,

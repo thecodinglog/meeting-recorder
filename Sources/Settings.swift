@@ -37,6 +37,7 @@ struct SettingsView: View {
     @AppStorage(MeetingWatcher.enabledKey) private var detect = true
     @AppStorage(MeetingWatcher.autoStopKey) private var autoStop = true
     @AppStorage(MeetingWatcher.phoneAutoRecordKey) private var phoneAutoRecord = true
+    @AppStorage(MeetingWindowCapture.autoDetectKey) private var autoDetectWindow = false
     @State private var loginOn = LoginItem.isOn
     @State private var loginText = LoginItem.statusText
 
@@ -82,6 +83,27 @@ struct SettingsView: View {
                                detail: "녹음 중 화면이 자동으로 꺼지지 않게 합니다. 기본 꺼짐. 화면을 켜 두면 배터리를 더 씁니다.",
                                isOn: $recorder.keepDisplayOnWhileRecording)
                     .disabled(!recorder.preventSleepWhileRecording)
+            }
+
+            Section("회의 화면 캡처") {
+                SettingsToggle("회의 창 자동 인식", systemImage: "macwindow.badge.plus",
+                               detail: "창을 고르지 않고 캡처하면 회의 앱의 창을 찾습니다. 화면 녹화 권한이 필요합니다. 기본 꺼짐.",
+                               isOn: $autoDetectWindow)
+                    .onChange(of: autoDetectWindow) { _, on in
+                        if on, !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+                    }
+                if autoDetectWindow, !CGPreflightScreenCaptureAccess() {
+                    HStack {
+                        Text("화면 녹화 권한을 허용한 뒤 앱을 다시 실행하세요. 그전에는 캡처할 창을 직접 고릅니다.")
+                            .font(.caption).foregroundStyle(.orange)
+                        Button("권한 설정 열기") { recorder.openPrivacySettings() }
+                    }
+                }
+                SettingsToggle("녹음 중 작은 창 표시", systemImage: "pip",
+                               detail: "녹음 상태와 캡처 버튼을 항상 위에 띄웁니다. 화면 전체를 공유하면 상대에게도 보일 수 있습니다. 기본 꺼짐.",
+                               isOn: $recorder.showsFloatingPanel)
+                Text("녹음 중 \(MeetingWindowCapture.shortcutLabel)로 선택한 창을 캡처합니다. 이미지는 긴 변 \(MeetingCaptureImage.maxEdge)픽셀 이내로 줄여 녹음 폴더에 저장합니다.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             RecordingAlertSettings(alerts: recorder.alerts)

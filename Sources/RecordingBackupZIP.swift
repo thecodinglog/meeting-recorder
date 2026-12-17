@@ -12,7 +12,7 @@ struct RecordingBackupZIP {
     private static let blockSize = 128 * 1_024
     private static let companions = Set([".tracks.json", RecordingInfo.fileName, RecordingBookmarks.fileName,
                                          RecordingQuality.fileName, RecordingRanges.fileName, MeetingMemo.fileName,
-                                         RecordingFavorite.fileName, ".meeting-project.json",
+                                         RecordingFavorite.fileName, ".meeting-project.json", MeetingCaptures.fileName,
                                          MeetingTransmissionLog.fileName] + MeetingDocuments.derivedNames)
 
     private struct Member {
@@ -127,7 +127,7 @@ struct RecordingBackupZIP {
         let name = parts[1]
         let kind = header.zip32(38) >> 16 & 0o170000
         guard name.isEmpty ? kind == 0o040000 : kind == 0o100000 else { throw Self.invalid }
-        let output = Self.companions.contains(name) || (!name.hasPrefix(".") && name.lowercased().hasSuffix(".m4a"))
+        let output = Self.companions.contains(name) || MeetingCaptures.isCaptureFile(name) || (!name.hasPrefix(".") && name.lowercased().hasSuffix(".m4a"))
         if output && name.utf8.count > 255 { throw Self.invalid }
         var index = 0
         var zip64 = Data()

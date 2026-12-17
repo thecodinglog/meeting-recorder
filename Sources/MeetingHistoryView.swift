@@ -195,7 +195,7 @@ private struct MeetingEventsView: View {
                             Spacer()
                             Text(event.started.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
                         }
-                        Text("\(event.provider.title) · \(event.model) · \(event.privacy.title)")
+                        Text("\(event.provider.title) · \(event.model) · \(event.privacy.title)" + (event.images.map { " · 캡처 \($0)장" } ?? ""))
                             .font(.callout).foregroundStyle(.secondary)
                     }.padding(.vertical, 5).textSelection(.enabled)
                 }

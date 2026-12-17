@@ -249,6 +249,9 @@ enum RecordingRecovery {
                     try RecordingInfo.readMetadata(original).write(to: stage.appendingPathComponent(name), options: .withoutOverwriting)
                 }
             }
+            // 캡처 명세가 손상돼도 음성 복구는 계속한다. 원래 폴더의 이미지는 그대로 남는다.
+            do { try MeetingCaptures.copy(from: folder, to: stage) }
+            catch { audioLog.error("캡처 복사 실패: \(error.localizedDescription, privacy: .public)") }
         }
         let files = try fm.contentsOfDirectory(at: stage, includingPropertiesForKeys: nil)
         let saved = try files.map { url -> RecordingSpace.File in

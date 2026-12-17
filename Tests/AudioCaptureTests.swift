@@ -162,6 +162,57 @@ struct AudioCaptureTests {
         }
     }
 
+    @Test func mutingSystemAudioPreservesTimingAndKeepsMicrophone() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let sink = AudioSink(folder: folder)
+        for index in 0..<10 {
+            let time = 100 + Double(index) * 0.1
+            if index == 2 { sink.setSystemMuted(true) }
+            if index == 5 { sink.setSystemMuted(false, at: CMTime(seconds: 100.6, preferredTimescale: 1000)) }
+            let mic = try tone(time: time)
+            let system = try tone(channels: 2, time: time)
+            sink.queue.sync {
+                sink.append(mic, microphone: true)
+                sink.append(system, microphone: false)
+            }
+            let levels = sink.takeLevels()
+            #expect(levels.microphone > 0.5)
+            #expect((2...5).contains(index) ? levels.system == 0 : levels.system > 0.5)
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let result = await sink.finish()
+        #expect(result.errors.isEmpty)
+        // 복구용 원본에도 끈 구간의 소리를 남기지 않는다.
+        let recovered = folder.appendingPathComponent("복구.caf")
+        let journal = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent("시스템.pcm")
+        _ = try RecordingRecovery.decode(source: journal, to: recovered, channels: 2)
+        for url in [folder.appendingPathComponent("시스템.m4a"), recovered] {
+            let file = try AVAudioFile(forReading: url)
+            let rate = file.processingFormat.sampleRate
+            #expect(abs(Double(file.length) / rate - 1) < 0.08)
+            for (time, silent) in [(0.1, false), (0.3, true), (0.51, true), (0.8, false)] {
+                file.framePosition = AVAudioFramePosition(time * rate)
+                let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 512))
+                try file.read(into: buffer)
+                let peak = try #require(UnsafeBufferPointer(start: buffer.floatChannelData![0],
+                                                            count: Int(buffer.frameLength)).map { abs($0) }.max())
+                #expect(silent ? peak < 0.001 : peak > 0.1)
+            }
+        }
+    }
+
+    @Test func mutedSystemAudioDoesNotRaiseSilenceWarnings() {
+        var state = RecordingAlertState(now: 0)
+        #expect(state.observe(now: 90, system: 0, microphone: 1, micEnabled: true, systemEnabled: false).isEmpty)
+        #expect(state.observe(now: 149, system: 0, microphone: 1, micEnabled: true).isEmpty)
+        #expect(state.observe(now: 150, system: 0, microphone: 1, micEnabled: true) == [.system])
+        var meter = RecordingQualityMeter()
+        meter.observe(microphone: false, start: 0, duration: 9, level: 0, muted: true)
+        #expect(meter.report(withMicrophone: false).events.isEmpty)
+    }
+
     @Test func systemOnlyRecordingDoesNotCreateMicrophoneFile() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

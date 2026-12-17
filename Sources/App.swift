@@ -21,7 +21,8 @@ struct MeetingRecorderApp: App {
             if recorder.isPaused {
                 Image(systemName: "pause.circle.fill").accessibilityLabel("녹음 일시정지")
             } else if recorder.isRecording {
-                RecordingStatusLabel(meter: recorder.menuBarMeter, microphone: recorder.microphoneIncluded)
+                RecordingStatusLabel(meter: recorder.menuBarMeter, microphone: recorder.microphoneIncluded,
+                                     system: recorder.systemIncluded)
             } else if recorder.isSaving {
                 Image(systemName: "hourglass")
             } else if recorder.isTranscribing {
@@ -63,18 +64,19 @@ struct MeetingRecorderApp: App {
 private struct RecordingStatusLabel: View {
     @ObservedObject var meter: MenuBarMeter
     let microphone: Bool
+    let system: Bool
 
     var body: some View {
         Image(nsImage: StatusIcon.recording(
             time: meter.value.elapsedText,
             microphone: microphone ? meter.value.micLevel : nil,
-            system: meter.value.systemLevel))
+            system: system ? meter.value.systemLevel : nil))
     }
 }
 
 /// 경과 시간·소리 크기를 그리는 부분만 감싼다. `live`가 false면 값을 관찰하지 않아,
 /// 닫힌 패널은 값이 바뀌어도 다시 계산하지 않는다.
-private struct MeterReader<Content: View>: View {
+struct MeterReader<Content: View>: View {
     let meter: RecordingMeter
     let live: Bool
     let content: (String, Float, Float) -> Content
@@ -379,11 +381,18 @@ struct PanelView: View {
                 MeterReader(meter: recorder.meter, live: revealed) { _, system, mic in
                     LevelCard(system: system, microphone: mic, microphoneIncluded: Binding(
                         get: { recorder.microphoneIncluded }, set: recorder.setMicrophoneIncluded),
-                        canToggleMicrophone: recorder.recordingMicrophone)
+                        canToggleMicrophone: recorder.recordingMicrophone,
+                        systemIncluded: Binding(get: { recorder.systemIncluded }, set: recorder.setSystemIncluded))
                 }
                 .reveal(revealed, index: 3)
                 RecordingAlertBanner(recorder: recorder)
                 LiveBookmarkView(bookmarks: recorder.bookmarks)
+                LiveCaptureView(capture: recorder.windowCapture)
+            }
+            if recorder.isRecording {
+                Toggle("작은 창 항상 위에 표시", isOn: $recorder.showsFloatingPanel)
+                    .toggleStyle(.switch).controlSize(.small)
+                    .help("다른 앱을 쓰는 동안 녹음 상태와 캡처 버튼을 띄워 둡니다.")
             }
 
             RecordingPlayerCard(library: recorder.library, recorder: recorder, compact: true)
@@ -617,10 +626,19 @@ struct LevelCard: View {
     let microphone: Float
     @Binding var microphoneIncluded: Bool
     let canToggleMicrophone: Bool
+    @Binding var systemIncluded: Bool
 
     var body: some View {
         VStack(spacing: 10) {
-            LevelRow(title: "회의 소리", systemImage: "speaker.wave.2.fill", level: system)
+            HStack(spacing: 8) {
+                LevelRow(title: "회의 소리", systemImage: systemIncluded ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                         level: systemIncluded ? system : 0, muted: !systemIncluded)
+                Toggle("회의 소리 녹음", isOn: $systemIncluded)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .help("이번 녹음에 회의 소리 포함")
+            }
             HStack(spacing: 8) {
                 LevelRow(title: "내 마이크", systemImage: microphoneIncluded ? "mic.fill" : "mic.slash.fill",
                          level: microphoneIncluded ? microphone : 0, muted: !microphoneIncluded)
@@ -630,6 +648,10 @@ struct LevelCard: View {
                     .labelsHidden()
                     .disabled(!canToggleMicrophone)
                     .help(canToggleMicrophone ? "이번 녹음에 내 마이크 포함" : "마이크를 제외하고 시작한 녹음입니다.")
+            }
+            if !systemIncluded && !microphoneIncluded {
+                Label("두 소리가 모두 꺼져 무음으로 저장됩니다.", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(12)

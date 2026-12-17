@@ -284,6 +284,24 @@ struct RecordingTimeline: View {
                         .position(x: 14 + CGFloat(bookmark.time / duration) * usable, y: 10)
                     }
                 }
+                if !handles, library.duration > 0 {
+                    ForEach(visibleCaptures(width: usable)) { capture in
+                        Button {
+                            library.pause()
+                            library.seek(to: min(capture.time, library.duration))
+                            NotificationCenter.default.post(name: MeetingCaptureList.showCapture, object: capture.id)
+                        } label: {
+                            Image(systemName: "camera.fill").font(.system(size: 10))
+                                .foregroundStyle(.teal)
+                                .frame(width: 18, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(RecordingLibrary.time(capture.time)) 캡처 보기")
+                        .accessibilityLabel("캡처 보기 \(RecordingLibrary.time(capture.time))")
+                        .position(x: 14 + CGFloat(min(capture.time, duration) / duration) * usable, y: height - 14)
+                    }
+                }
                 if handles {
                     handle(start: true, width: width).position(x: startX - 7, y: height / 2)
                     handle(start: false, width: width).position(x: endX + 7, y: height / 2)
@@ -303,6 +321,13 @@ struct RecordingTimeline: View {
         return library.bookmarks.filter { mark in
             guard mark.time >= 0, mark.time < library.duration else { return false }
             return occupied.insert(Int(mark.time / library.duration * Double(width) / 16)).inserted
+        }
+    }
+
+    private func visibleCaptures(width: CGFloat) -> [MeetingCapture] {
+        var occupied = Set<Int>()
+        return library.captures.filter {
+            occupied.insert(Int(min($0.time, library.duration) / library.duration * Double(width) / 18)).inserted
         }
     }
 

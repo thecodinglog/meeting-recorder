@@ -10,10 +10,10 @@ enum StatusIcon {
     private static let micGlyph = symbol("mic.fill")
     private static let speakerGlyph = symbol("speaker.wave.2.fill")
 
-    static func recording(time: String, microphone: Float?, system: Float) -> NSImage {
+    static func recording(time: String, microphone: Float?, system: Float?) -> NSImage {
         var parts: [(NSImage, Float)] = []
         if let microphone, let mic = micGlyph { parts.append((mic, microphone)) }
-        if let speaker = speakerGlyph { parts.append((speaker, system)) }
+        if let system, let speaker = speakerGlyph { parts.append((speaker, system)) }
 
         let text = NSAttributedString(string: time, attributes: [.font: font, .foregroundColor: NSColor.black])
         let textSize = text.size()

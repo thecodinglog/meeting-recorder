@@ -12,8 +12,12 @@ final class AudioSink: NSObject, @unchecked Sendable {
     private let microphone: TrackWriter
     private let systemNormalizer = AudioNormalizer(channels: 2)
     private let microphoneNormalizer = AudioNormalizer(channels: 1)
-    private var microphoneMuted = false
-    private var microphoneResumeTime: CMTime = .negativeInfinity
+    private struct Mute {
+        var on = false
+        var resumeTime: CMTime = .negativeInfinity
+    }
+    private var microphoneMute = Mute()
+    private var systemMute = Mute()
     private var pauseTime: CMTime?
     private var resumeTime: CMTime = .negativeInfinity
     private var pausedDuration: CMTime = .zero
@@ -37,11 +41,22 @@ final class AudioSink: NSObject, @unchecked Sendable {
 
     func setMicrophoneMuted(_ muted: Bool, at time: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) {
         queue.sync {
-            guard muted != microphoneMuted else { return }
-            microphoneMuted = muted
-            if !muted { microphoneResumeTime = time }
+            guard muted != microphoneMute.on else { return }
+            microphoneMute.on = muted
+            if !muted { microphoneMute.resumeTime = time }
             microphoneNormalizer.reset()
             levelLock.withLock { microphonePeak = 0 }
+        }
+    }
+
+    /// 끈 동안에도 같은 길이의 무음을 써서 두 트랙의 시간축을 유지한다.
+    func setSystemMuted(_ muted: Bool, at time: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) {
+        queue.sync {
+            guard muted != systemMute.on else { return }
+            systemMute.on = muted
+            if !muted { systemMute.resumeTime = time }
+            systemNormalizer.reset()
+            levelLock.withLock { systemPeak = 0 }
         }
     }
 
@@ -89,8 +104,9 @@ final class AudioSink: NSObject, @unchecked Sendable {
         do {
             guard let clipped = try AudioSamples.slice(sampleBuffer, from: resumeTime, until: pauseTime) else { return }
             let normalizer = isMicrophone ? microphoneNormalizer : systemNormalizer
-            // 다시 켠 뒤 늦게 도착한 마이크 버퍼도 캡처 시각으로 걸러낸다.
-            let silence = isMicrophone && (microphoneMuted || clipped.presentationTimeStamp < microphoneResumeTime)
+            // 다시 켠 뒤 늦게 도착한 버퍼도 캡처 시각으로 걸러낸다.
+            let mute = isMicrophone ? microphoneMute : systemMute
+            let silence = mute.on || clipped.presentationTimeStamp < mute.resumeTime
             let input = silence ? try AudioSamples.silence(matching: clipped) : clipped
             guard let converted = try normalizer.convert(input) else { return }
             let sample = try adjusted(converted)

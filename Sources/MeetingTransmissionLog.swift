@@ -43,6 +43,8 @@ struct MeetingTransmissionLog: Sendable {
         let kind: Kind
         let privacy: MeetingPrivacyStatus
         var outcome: Outcome
+        /// 함께 보낸 캡처 수. 이전 이력에는 없다.
+        var images: Int? = nil
     }
 
     /// 직접 입력한 모델 값에서 경로나 임의의 문장이 기록되는 일을 피한다.
@@ -84,10 +86,10 @@ struct MeetingTransmissionLog: Sendable {
         }
     }
 
-    func track(_ kind: Kind, perform: () async throws -> String) async throws -> String {
+    func track(_ kind: Kind, images: Int = 0, perform: () async throws -> String) async throws -> String {
         try Task.checkCancellation()
         var event = Event(id: UUID(), started: Date(), provider: provider, model: Self.displayModel(model),
-                          kind: kind, privacy: privacy, outcome: .pending)
+                          kind: kind, privacy: privacy, outcome: .pending, images: images > 0 ? images : nil)
         var recorded: [URL] = []
         defer {
             // 저장 장치가 분리되면 처음 기록한 ‘응답 미확인’ 상태가 남는다.
