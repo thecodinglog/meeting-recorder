@@ -225,12 +225,13 @@ private struct RecordingRow<Pin: View>: View {
                     Text(verbatim: item.title)
                         .font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
-                    if item.favorite || hovered {
-                        pin()
-                            .labelStyle(.iconOnly).buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(item.favorite ? Color.orange : Color.secondary)
-                    }
+                    // 호버 여부와 상관없이 자리를 잡아 두고 보이기만 바꾼다. 조건부로 넣으면 행 크기가 바뀌어 목록이 흔들린다.
+                    pin()
+                        .labelStyle(.iconOnly).buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(item.favorite ? Color.orange : Color.secondary)
+                        .opacity(item.favorite || hovered ? 1 : 0)
+                        .allowsHitTesting(item.favorite || hovered)
                 }
                 HStack(spacing: 6) {
                     Text(Self.date(item.createdAt))
@@ -244,9 +245,9 @@ private struct RecordingRow<Pin: View>: View {
                             NSWorkspace.shared.open(item.folder.appendingPathComponent(MeetingDocuments.minutesName))
                         }
                     }
-                    if hovered {
-                        icon("folder", title: "녹음 폴더 열기") { NSWorkspace.shared.open(item.folder) }
-                    }
+                    icon("folder", title: "녹음 폴더 열기") { NSWorkspace.shared.open(item.folder) }
+                        .opacity(hovered ? 1 : 0)
+                        .allowsHitTesting(hovered)
                 }
                 if !source.isEmpty {
                     Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(2)
