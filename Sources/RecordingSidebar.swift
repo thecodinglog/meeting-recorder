@@ -211,55 +211,56 @@ private struct RecordingRow<Pin: View>: View {
     @ViewBuilder let pin: () -> Pin
     @State private var hovered = false
 
-    private var symbol: String { hasMinutes ? "doc.text.fill" : transcript != nil ? "text.alignleft" : "waveform" }
+    /// 아이콘이 없는 칸. 아이콘 버튼과 같은 크기로 자리만 잡는다.
+    private var emptySlot: some View {
+        Color.clear.frame(width: RowIconSlot.width, height: RowIconSlot.height).accessibilityHidden(true)
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.07))
-                .frame(width: 32, height: 32)
-                .overlay(Image(systemName: symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(verbatim: item.title)
-                        .font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    // 호버 여부와 상관없이 자리를 잡아 두고 보이기만 바꾼다. 조건부로 넣으면 행 크기가 바뀌어 목록이 흔들린다.
-                    pin()
-                        .labelStyle(.iconOnly).buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(item.favorite ? Color.orange : Color.secondary)
-                        .opacity(item.favorite || hovered ? 1 : 0)
-                        .allowsHitTesting(item.favorite || hovered)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: item.title)
+                    .font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                // 호버 여부와 상관없이 자리를 잡아 두고 보이기만 바꾼다. 조건부로 넣으면 행 크기가 바뀌어 목록이 흔들린다.
+                // 폴더 버튼과 같은 스타일·크기라 맨 오른쪽 열에 맞고, 마우스를 올리면 버튼 배경이 깔린다.
+                pin()
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(RowIconButtonStyle(tint: item.favorite ? .orange : nil))
+                    .opacity(item.favorite || hovered ? 1 : 0)
+                    .allowsHitTesting(item.favorite || hovered)
+            }
+            HStack(spacing: 6) {
+                Text(Self.date(item.createdAt))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 4)
+                // 전사·회의록·폴더 순서의 고정 열. 없는 항목도 빈 칸으로 남겨 아이콘이 줄마다 같은 위치에 선다.
+                if let transcript {
+                    icon("text.alignleft", title: "전사 열기") { NSWorkspace.shared.open(transcript) }
+                } else {
+                    emptySlot
                 }
-                HStack(spacing: 6) {
-                    Text(Self.date(item.createdAt))
-                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let transcript {
-                        icon("text.alignleft", title: "전사 열기") { NSWorkspace.shared.open(transcript) }
+                if hasMinutes {
+                    icon("doc.text", title: "회의록 열기") {
+                        NSWorkspace.shared.open(item.folder.appendingPathComponent(MeetingDocuments.minutesName))
                     }
-                    if hasMinutes {
-                        icon("doc.text", title: "회의록 열기") {
-                            NSWorkspace.shared.open(item.folder.appendingPathComponent(MeetingDocuments.minutesName))
-                        }
-                    }
-                    icon("folder", title: "녹음 폴더 열기") { NSWorkspace.shared.open(item.folder) }
-                        .opacity(hovered ? 1 : 0)
-                        .allowsHitTesting(hovered)
+                } else {
+                    emptySlot
                 }
-                if !source.isEmpty {
-                    Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                }
-                if let transcriptJob, let queue {
-                    RecordingJobLabel(job: transcriptJob, queue: queue)
-                } else if item.transcriptOutdated {
-                    Label("다시 전사 필요", systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary)
-                }
-                if let minutesJob, let queue {
-                    RecordingJobLabel(job: minutesJob, queue: queue)
-                }
+                icon("folder", title: "녹음 폴더 열기") { NSWorkspace.shared.open(item.folder) }
+                    .opacity(hovered ? 1 : 0)
+                    .allowsHitTesting(hovered)
+            }
+            if !source.isEmpty {
+                Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            if let transcriptJob, let queue {
+                RecordingJobLabel(job: transcriptJob, queue: queue)
+            } else if item.transcriptOutdated {
+                Label("다시 전사 필요", systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary)
+            }
+            if let minutesJob, let queue {
+                RecordingJobLabel(job: minutesJob, queue: queue)
             }
         }
         .padding(.vertical, 5)
@@ -289,18 +290,28 @@ private struct RecordingRow<Pin: View>: View {
     }
 }
 
+/// 목록 줄 오른쪽 아이콘 한 칸의 크기. 빈 칸도 같은 크기로 자리를 잡아 줄마다 아이콘 열이 맞는다.
+private enum RowIconSlot {
+    static let width: CGFloat = 22
+    static let height: CGFloat = 20
+}
+
 /// 테두리 없이 아이콘만 두고 마우스를 올리면 옅은 배경을 깐다.
+/// tint를 주면 호버와 상관없이 그 색으로 그린다(고정된 핀).
 private struct RowIconButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { HoverIcon(configuration: configuration) }
+    var tint: Color?
+
+    func makeBody(configuration: Configuration) -> some View { HoverIcon(configuration: configuration, tint: tint) }
 
     private struct HoverIcon: View {
         let configuration: ButtonStyle.Configuration
+        let tint: Color?
         @State private var hovered = false
         var body: some View {
             configuration.label
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(hovered ? Color.primary : Color.secondary)
-                .frame(width: 22, height: 20)
+                .foregroundStyle(tint ?? (hovered ? Color.primary : Color.secondary))
+                .frame(width: RowIconSlot.width, height: RowIconSlot.height)
                 .background(RoundedRectangle(cornerRadius: 5)
                     .fill(Color.primary.opacity(configuration.isPressed ? 0.18 : hovered ? 0.1 : 0)))
                 .contentShape(Rectangle())
