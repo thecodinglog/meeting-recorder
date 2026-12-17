@@ -15,11 +15,7 @@ struct TranscriptionQueueView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Label("작업 큐", systemImage: "list.bullet.rectangle").font(.title2.bold())
-                    Text("녹음별 전사와 회의록 작성을 순서대로 처리합니다.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
+                Label("작업 큐", systemImage: "list.bullet.rectangle").font(.title2.bold())
                 Spacer()
                 Button { recorder.chooseAndTranscribe() } label: {
                     Label("파일·폴더 추가…", systemImage: "plus")
@@ -63,8 +59,7 @@ struct TranscriptionQueueView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             if queue.items.isEmpty && queue.reviews.isEmpty {
-                ContentUnavailableView("대기 중인 작업이 없습니다", systemImage: "doc.badge.plus",
-                                       description: Text("녹음 목록에서 여러 항목을 선택해 전사하거나 회의록을 작성하세요."))
+                ContentUnavailableView("대기 중인 작업이 없습니다", systemImage: "doc.badge.plus")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -86,8 +81,6 @@ struct TranscriptionQueueView: View {
                     }.padding(2)
                 }
             }
-            Text("다음 실행에서 미완료 전사를 다시 시작합니다. 회의록은 내용을 다시 확인하고 요청할 때만 AI로 전송합니다.")
-                .font(.caption).foregroundStyle(.secondary)
         }
         .padding(24)
         .frame(minWidth: 720, minHeight: 440)

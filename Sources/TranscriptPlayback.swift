@@ -8,7 +8,8 @@ struct TranscriptPlayback {
         let end: Double
         let speaker: String
         let text: String
-        var playFrom: Double { max(0, start - 3) }
+        /// 누른 발화가 바로 들리고 현재 발화로 강조되도록 시작 시각부터 재생한다.
+        var playFrom: Double { start }
     }
 
     let id = UUID()

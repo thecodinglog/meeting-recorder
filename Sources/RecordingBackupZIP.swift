@@ -12,7 +12,7 @@ struct RecordingBackupZIP {
     private static let blockSize = 128 * 1_024
     private static let companions = Set([".tracks.json", RecordingInfo.fileName, RecordingRanges.fileName,
                                          RecordingFavorite.fileName, MeetingCaptures.fileName,
-                                         MeetingTransmissionLog.fileName] + MeetingDocuments.derivedNames)
+                                         MeetingDocuments.legacyAIEventsName] + MeetingDocuments.derivedNames)
 
     private struct Member {
         let path: Data

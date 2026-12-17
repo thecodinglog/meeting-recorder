@@ -62,7 +62,7 @@ struct PlaybackResourceTests {
             .needsReload(from: current, changedFolders: []))
     }
 
-    @Test func reopeningUsesStoredWaveformAndSilenceWithoutDecodingOrRewriting() async throws {
+    @Test func reopeningUsesStoredWaveformWithoutDecodingOrRewriting() async throws {
         let f = try Fixture()
         defer { f.remove() }
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
@@ -74,9 +74,7 @@ struct PlaybackResourceTests {
             try file.write(from: buffer)
         }
         let first = try await RecordingWaveform.analyze(f.recording, duration: 5, cache: f.cache)
-        // 건너뛰기 구간의 앞뒤 여유(0.25초씩)를 더하면 실제 무음 길이가 된다.
-        let quiet = first.silence.ranges.reduce(0.0) { $0 + ($1.upperBound - $1.lowerBound) + 0.5 }
-        #expect(abs(quiet - 3) < 0.03)
+        #expect(first.peaks.count == 900)
         let file = try #require(f.files().first)
         let stamp = try #require(RecordingSpace.File(file))
         let bytes = try Data(contentsOf: file)
@@ -88,9 +86,6 @@ struct PlaybackResourceTests {
         }
         #expect(RecordingSpace.File(file) == stamp)
         #expect(reopened.peaks == first.peaks)
-        #expect(reopened.silence.ranges == first.silence.ranges)
-        let target = try #require(reopened.silence.target(at: 2))
-        #expect(abs(target - 3.75) < 0.03)
     }
 
     @Test func editsDurationAndReplacementInvalidateStoredAnalysis() async throws {

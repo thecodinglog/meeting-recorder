@@ -151,10 +151,11 @@ private struct TranscriptReader: View {
                     Button("회의록 근거 시각에서 찾기") { showMinutes = true }
                 }
             } else {
-                Text("\(results.count)건 · 문장을 누르면 표시된 시각 3초 전부터 재생합니다.")
+                Text("\(results.count)건")
                     .font(.caption).foregroundStyle(.secondary)
-                CueList(cues: results, names: displayNames, clock: library.clock,
-                        edit: minutes == nil && library.canModify(recording) ? edit : nil) { cue in
+                CueList(cues: results, names: displayNames, clock: library.clock, playing: library.isPlaying,
+                        edit: minutes == nil && library.canModify(recording) ? edit : nil,
+                        toggle: { library.togglePlayback() }) { cue in
                     library.pause()
                     library.seek(to: cue.playFrom)
                     library.togglePlayback()
@@ -211,16 +212,20 @@ private struct CueList: View {
     let cues: [TranscriptPlayback.Cue]
     let names: [String: String]
     let clock: PlaybackClock
+    let playing: Bool
     let edit: ((TranscriptPlayback.Cue) -> Void)?
+    let toggle: () -> Void
     let play: (TranscriptPlayback.Cue) -> Void
     @State private var active: Int?
     @State private var follow = true
+    @AppStorage("transcriptList.height") private var height = 230.0
+    @State private var resizeBase: Double?
 
     var body: some View {
         ScrollViewReader { proxy in
             List(cues) { cue in
-                HStack {
-                    playButton(cue)
+                HStack(alignment: .top) {
+                    row(cue)
                     if let edit {
                         Button { edit(cue) } label: { Image(systemName: "pencil") }
                             .buttonStyle(DocumentButtonStyle())
@@ -230,33 +235,66 @@ private struct CueList: View {
                 }
             }
             .listStyle(.plain)
-            .frame(height: 230)
+            .frame(height: min(max(height, 140), 900))
             .onReceive(clock.$position.map { TranscriptPlayback.current(in: cues, at: $0) }.removeDuplicates()) { current in
                 if active != current { active = current }
             }
             .onChange(of: active) { _, current in
                 if follow, let current { proxy.scrollTo(current, anchor: .center) }
             }
+            resizeGrip
             Toggle("현재 발화 따라가기", isOn: $follow).font(.caption)
         }
     }
 
-    private func playButton(_ cue: TranscriptPlayback.Cue) -> some View {
-        Button { play(cue) } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+    /// 목록 아래 손잡이를 끌어 높이를 바꾼다. 마지막 높이는 다음에도 유지한다.
+    private var resizeGrip: some View {
+        Capsule().fill(Color.secondary.opacity(0.45)).frame(width: 40, height: 5)
+            .frame(maxWidth: .infinity).frame(height: 12)
+            .contentShape(Rectangle())
+            .onHover { inside in if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() } }
+            .gesture(DragGesture(minimumDistance: 1).onChanged { value in
+                if resizeBase == nil { resizeBase = min(max(height, 140), 900) }
+                height = min(max((resizeBase ?? height) + value.translation.height, 140), 900)
+            }.onEnded { _ in resizeBase = nil })
+            .help("끌어서 목록 높이 조절")
+            .accessibilityLabel("발화 목록 높이")
+            .accessibilityAdjustableAction { direction in
+                height = min(max(height + (direction == .increment ? 40 : -40), 140), 900)
+            }
+    }
+
+    /// 타임코드 아래 작은 버튼은 지금 발화면 재생과 일시정지를 오가고, 다른 발화면 그 발화부터 재생한다.
+    private func row(_ cue: TranscriptPlayback.Cue) -> some View {
+        let current = active == cue.id
+        let pausing = current && playing
+        return HStack(alignment: .top, spacing: 10) {
+            VStack(spacing: 4) {
                 Text(RecordingLibrary.time(cue.start))
                     .font(.system(.caption, design: .monospaced)).foregroundStyle(Theme.blue)
+                Button { current ? toggle() : play(cue) } label: {
+                    Image(systemName: pausing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(current ? Color.white : Theme.blue)
+                        .frame(width: 22, height: 18)
+                        .background(Capsule().fill(current ? Theme.blue : Theme.blue.opacity(0.12)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(pausing ? "일시 정지" : "재생")
+                .accessibilityLabel("\(RecordingLibrary.time(cue.start)) \(pausing ? "일시 정지" : "재생")")
+            }
+            Button { play(cue) } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     if !cue.speaker.isEmpty {
                         Text(names[cue.speaker] ?? cue.speaker).font(.caption.bold()).foregroundStyle(.secondary)
                     }
                     Text(cue.text).multilineTextAlignment(.leading)
                 }
-                Spacer(minLength: 0)
-            }
-            .padding(6).contentShape(Rectangle())
-            .background(active == cue.id ? Theme.blue.opacity(0.15) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6))
-        }.buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+        .padding(6)
+        .background(current ? Theme.blue.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
     }
 }

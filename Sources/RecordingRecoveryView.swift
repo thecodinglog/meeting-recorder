@@ -21,8 +21,6 @@ struct RecordingRecoveryView: View {
                     .disabled(current != nil || loading)
                 Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction).disabled(current != nil)
             }
-            Text("중단된 녹음과 Mac에 남은 녹음을 확인합니다. 저장한 파일을 확인한 뒤에만 복구용 원본을 정리합니다.")
-                .font(.callout).foregroundStyle(.secondary)
             if !recorder.canChangeStorage && current == nil {
                 Text("녹음과 대기 중인 작업을 마치면 복구하거나 다시 저장할 수 있습니다.").foregroundStyle(.orange)
             }

@@ -103,7 +103,6 @@ private struct MeetingTemplateEditor: View {
             TextEditor(text: $draft.instructions)
                 .frame(height: 160).padding(6)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
-            Text("모든 회의록에는 결정 사항과 후속 할 일도 포함됩니다.").foregroundStyle(.secondary)
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Spacer()

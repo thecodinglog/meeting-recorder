@@ -34,9 +34,7 @@ struct MeetingHistoryTests {
         #expect(restored.current?.metadata.privacy == .masked)
         #expect(restored.previous.map(\.text) == ["둘째 버전"])
         #expect(restored.previous.first?.metadata.privacy == .original)
-        #expect(try MeetingTransmissionLog.events(in: root).isEmpty)
         #expect(MeetingDocuments.derivedNames.contains(MeetingMinutesHistory.fileName))
-        #expect(!MeetingDocuments.derivedNames.contains(MeetingTransmissionLog.fileName))
     }
 
     @Test func staleRestoreDoesNotReplaceANewerLocalEditOrLoseHistory() async throws {
@@ -86,66 +84,5 @@ struct MeetingHistoryTests {
         let pages = try await MeetingMinutesPreview.pages(for: long, comparingWith: nil)
         #expect(pages.count > 1)
         #expect(pages.joined() == long)
-    }
-
-    @Test func logTracksEachPartAndFinalRequestWithoutPrivateContentOrQueueReceipt() async throws {
-        let root = try folder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let text = String(repeating: "가", count: 13_000)
-        let input = TranscriptDocument(title: "기밀제목", segments: [
-            .init(start: 1, end: 2, speaker: "화자1", text: "기밀원문" + text),
-            .init(start: 3, end: 4, speaker: "화자1", text: "기밀원문" + text)
-        ])
-        let payload = MeetingPayload(document: input, profiles: [.init(id: "화자1", name: "기밀이름")], request: "기밀지시")
-        let log = MeetingTransmissionLog(folders: [root], provider: .codex, model: "model-a", privacy: .original)
-        let job = UUID()
-        try await QueueReceipt.$current.withValue(job) {
-            _ = try await MeetingLLM.compose(payload: payload, log: log, progress: { _ in }) { _, _ in
-                let event = try MeetingTransmissionLog.events(in: root).first
-                #expect(event?.outcome == .pending)
-                return "기밀응답"
-            }
-        }
-        #expect(!QueueReceipt.exists(for: job, in: root))
-        let events = try MeetingTransmissionLog.events(in: root)
-        #expect(events.map(\.kind) == [.minutes, .partial, .partial])
-        #expect(events.allSatisfy { $0.outcome == .received && $0.privacy == .original && $0.model == "model-a" })
-        let raw = try String(contentsOf: root.appendingPathComponent(MeetingTransmissionLog.fileName), encoding: .utf8)
-        #expect(!raw.contains("기밀"))
-        #expect(!raw.contains("가가가"))
-    }
-
-    @Test func twoRecordingComparisonLogsOnlyStatusEvenOnFailureAndCancel() async throws {
-        let a = try folder(), b = try folder()
-        defer {
-            try? FileManager.default.removeItem(at: a)
-            try? FileManager.default.removeItem(at: b)
-        }
-        let log = MeetingTransmissionLog(folders: [a, b], provider: .claude, model: "기밀 모델", privacy: .masked)
-        await #expect(throws: RecordingError.self) {
-            try await log.track(.comparison) { throw RecordingError.invalid("기밀 오류") }
-        }
-        await #expect(throws: CancellationError.self) {
-            try await log.track(.comparison) { throw CancellationError() }
-        }
-        for root in [a, b] {
-            let events = try MeetingTransmissionLog.events(in: root)
-            #expect(events.map(\.outcome) == [.cancelled, .failed])
-            #expect(events.allSatisfy { $0.kind == .comparison && $0.provider == .claude && $0.privacy == .masked })
-            let raw = try String(contentsOf: root.appendingPathComponent(MeetingTransmissionLog.fileName), encoding: .utf8)
-            #expect(!raw.contains("기밀"))
-        }
-    }
-
-    @Test func unavailableAuditFileStopsRequestBeforeInvokingTheProvider() async throws {
-        let root = try folder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        try Data("손상".utf8).write(to: root.appendingPathComponent(MeetingTransmissionLog.fileName))
-        let log = MeetingTransmissionLog(folders: [root], provider: .codex, model: "", privacy: .reviewed)
-        var invoked = false
-        await #expect(throws: RecordingError.self) {
-            try await log.track(.minutes) { invoked = true; return "응답" }
-        }
-        #expect(!invoked)
     }
 }

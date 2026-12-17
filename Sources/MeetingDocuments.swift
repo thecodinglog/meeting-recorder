@@ -163,6 +163,18 @@ enum MeetingDocuments {
     }
 
     struct SpeakerAssignments: Codable { let fingerprint: String; let profiles: [SpeakerProfile] }
+    /// 예전 버전이 녹음 폴더에 남긴 AI 전송 이력 파일. 기능은 제거했지만 이동·백업 복원이 실패하지 않도록 허용한다.
+    static let legacyAIEventsName = ".meeting-ai-events.json"
+
+    /// 직접 입력한 모델 값에서 경로나 임의의 문장이 표시되는 일을 피한다.
+    static func displayModel(_ model: String) -> String {
+        let value = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return "기본 모델 (자동)" }
+        guard value.utf8.count <= 96, value.range(of: #"^[a-zA-Z][a-zA-Z0-9_.:-]*$"#,
+                                                 options: .regularExpression) != nil else { return "직접 입력 모델" }
+        return value
+    }
+
     struct MinutesMetadata: Codable, Sendable {
         let fingerprint: String
         let provider: String
@@ -174,7 +186,7 @@ enum MeetingDocuments {
 
         var summary: String {
             let source = MeetingLLMProvider(rawValue: provider)?.title ?? "AI 정보 없음"
-            let selected = provider.isEmpty ? "모델 미상" : MeetingTransmissionLog.displayModel(model)
+            let selected = provider.isEmpty ? "모델 미상" : MeetingDocuments.displayModel(model)
             return "\(createdAt.formatted(date: .abbreviated, time: .standard)) · \(source) · \(selected) · \(privacy?.title ?? "가림 기록 없음")"
         }
     }
@@ -259,5 +271,17 @@ enum MeetingDocuments {
         guard let data = try? RecordingInfo.readMetadata(folder.appendingPathComponent(metadataName)),
               let metadata = try? JSONDecoder().decode(MinutesMetadata.self, from: data) else { return false }
         return MeetingMinutesFreshness.reference(metadata, document: document, profiles: profiles).status(for: profiles) == .current
+    }
+}
+
+enum MeetingPrivacyStatus: String, Codable, Sendable {
+    case masked, reviewed, original
+
+    var title: String {
+        switch self {
+        case .masked: "가림 적용"
+        case .reviewed: "검토 후 원문 사용"
+        case .original: "원문 사용"
+        }
     }
 }

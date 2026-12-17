@@ -91,8 +91,6 @@ struct TranscriptEditView: View {
                       range.lowerBound >= text.startIndex, range.upperBound <= text.endIndex else { return }
                 source = String(text[range])
             }
-        Text("발화에서 단어를 선택하면 아래 사전의 원래 표현에 들어갑니다. 교정할 내용을 확인하고 등록하세요.")
-            .font(.caption).foregroundStyle(.secondary)
         registration
     }
 
@@ -119,8 +117,6 @@ struct TranscriptEditView: View {
     }
 
     @ViewBuilder private var dictionaryEditor: some View {
-        Text("모든 녹음에 공통으로 적용할 사전입니다. 표현을 누르면 수정할 수 있습니다.")
-            .foregroundStyle(.secondary).font(.callout)
         registration
         let visible = dictionary.rules
         List(visible) { rule in
@@ -168,8 +164,6 @@ struct TranscriptEditView: View {
         }
         .frame(height: 290)
         .overlay { if changes.isEmpty { Text("교정할 표현이 없습니다.").foregroundStyle(.secondary) } }
-        Text("전사 원본을 보관합니다. 수정된 전사를 회의록에 반영하려면 회의록을 다시 작성하세요.")
-            .font(.caption).foregroundStyle(.secondary)
     }
 
     private func previewChanges() {

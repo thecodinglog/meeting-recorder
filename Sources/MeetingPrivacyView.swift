@@ -18,8 +18,6 @@ struct MeetingPrivacyControls: View {
                 TextField("가릴 고객사명 직접 입력 · 쉼표로 구분", text: $rules.companies)
             }
             TextField("그 밖에 가릴 표현 · 쉼표로 구분", text: $rules.terms)
-            Text("화자 이름과 입력한 표현, 숫자·이메일 형식을 이 Mac에서 찾습니다. 누락된 표현은 위에 추가한 뒤 다시 확인하세요.")
-                .font(.caption).foregroundStyle(.secondary)
         }.textFieldStyle(.roundedBorder)
     }
 }
@@ -74,14 +72,11 @@ struct MeetingMinutesButton: View {
     }
 
     var body: some View {
+        // 가림 미리보기는 전사가 있어야 열 수 있다. 전사는 화면의 전사 버튼으로 먼저 만든다.
         let needsTranscript = notes.privacy.enabled && !missing.isEmpty
-        let title = needsTranscript ? "미리보기용 전사 시작" : notes.privacy.enabled ? "전송 내용 미리보기…" : "원문으로 회의록 작성…"
+        let title = notes.privacy.enabled ? "전송 내용 미리보기…" : "원문으로 회의록 작성…"
         Button(title) {
             if !notes.privacy.enabled { warning = true; return }
-            if needsTranscript {
-                recorder.transcribe(missing.map(\.folder), track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
-                return
-            }
             do {
                 if recordings.contains(where: { $0.folder == notes.folder }) { try notes.persistProfileChanges() }
                 error = nil
@@ -89,7 +84,7 @@ struct MeetingMinutesButton: View {
             } catch { self.error = error.localizedDescription }
         }
         .buttonStyle(.borderedProminent)
-        .disabled(!recorder.canAddTranscriptions || recorder.library.isBusy || recordings.isEmpty ||
+        .disabled(needsTranscript || !recorder.canAddTranscriptions || recorder.library.isBusy || recordings.isEmpty ||
                   recordings.contains { recorder.hasPendingWork(in: $0.folder) } ||
                   (!notes.privacy.enabled && notes.selectedStatus?.ready != true) ||
                   (!missing.isEmpty && !Transcriber.isAvailable))
@@ -148,8 +143,6 @@ struct MeetingReviewSheet: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if let error { Text(error).font(.callout).foregroundStyle(.red) }
-            Text("확인한 사본으로 회의록을 작성합니다. 긴 전사는 여러 번 나누어 보내며 부분 요약을 다시 전달합니다. 원본 전사는 그대로 유지됩니다.")
-                .font(.caption).foregroundStyle(.secondary)
             if notes.selectedStatus?.ready != true { Text("전송하려면 선택한 AI의 연결 상태를 확인하세요.").foregroundStyle(.orange).font(.caption) }
             HStack {
                 Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)

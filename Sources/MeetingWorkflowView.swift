@@ -46,8 +46,6 @@ struct MeetingWorkflowView: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
                 Label("1. 음성 전사", systemImage: "waveform").font(.headline)
-                Text("선택한 트랙을 이 Mac에서 전사합니다. 다시 전사하면 이 녹음의 전사 문서를 갱신합니다.")
-                    .font(.caption).foregroundStyle(.secondary)
                 TranscriptionTrackPicker(selection: $track, folders: [recording.folder])
                 SpeakerOptions(maxSpeakers: $maxSpeakers)
                 HStack {
@@ -71,8 +69,6 @@ struct MeetingWorkflowView: View {
                         Text("이 결과는 마이크 화자 구분을 끄고 작성했습니다. ‘나’ 한 명 표시는 자동 인원 추정 결과가 아닙니다.")
                             .font(.caption).foregroundStyle(.orange)
                     }
-                    Text("화자를 확인해 이름과 역할을 입력하세요. 자동 분리는 틀릴 수 있으며, 비워 둔 정보는 추측하지 않습니다.")
-                        .font(.caption).foregroundStyle(.secondary)
                     ForEach($notes.profiles) { $profile in
                         let sample = notes.samples[profile.id]
                         let active = library.speakerSample?.speaker == profile.id
@@ -114,7 +110,7 @@ struct MeetingWorkflowView: View {
                         Text(document.warnings.joined(separator: "\n")).font(.caption).foregroundStyle(.orange)
                     }
                 } else {
-                    Text(notes.privacy.enabled ? "먼저 전사한 뒤 외부 AI에 보낼 내용을 확인하세요." : "회의록 작성을 선택하면 이 녹음을 먼저 전사합니다.")
+                    Text("전사가 없습니다.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 MeetingGenerationSettings(notes: notes)
@@ -182,7 +178,6 @@ private struct SpeakerOptions: View {
                 Text(selectedEngine == .community1 ? "자동" : "자동 (최대 10명)").tag(0)
                 ForEach(1...20, id: \.self) { Text("\($0)명").tag($0) }
             }.pickerStyle(.menu)
-            Text("새로 추가하는 전사 작업에 적용됩니다.").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -236,8 +231,6 @@ private struct MeetingGenerationSettings: View {
                 .help("캡처한 슬라이드와 화면의 용어·수치로 회의록을 보완합니다. 캡처가 없으면 적용되지 않습니다.")
             Toggle("AI에 보내기 전에 개인정보를 가리고 내용 확인", isOn: $notes.privacy.enabled)
                 .help("전화번호·이름 등을 가린 사본을 먼저 보여 주고, 확인한 내용만 보냅니다.")
-            Text("회의록 작성 시 전사, 화자 정보, 템플릿과 추가 요청을 선택한 AI(\(notes.provider.title))로 보냅니다. 화면 캡처는 옵션을 켠 경우에만 보냅니다.")
-                .font(.caption).foregroundStyle(.secondary)
         }
         .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
         .onDisappear { notes.privacy.enabled = true }
@@ -263,8 +256,6 @@ struct BatchRecordingWorkflow: View {
             }.disabled(!recorder.canAddTranscriptions || !Transcriber.isAvailable)
             Divider()
             MeetingGenerationSettings(notes: notes)
-            Text(notes.privacy.enabled ? "전사가 없는 녹음은 먼저 전사하세요. 미리보기에서 녹음별로 전송할 내용을 확인할 수 있습니다." : "전사가 필요한 녹음은 먼저 전사한 뒤 회의록을 작성합니다.")
-                .font(.caption).foregroundStyle(.secondary)
             MeetingMinutesButton(recorder: recorder, notes: notes, recordings: recordings,
                                  track: track, maxSpeakers: maxSpeakers)
         }.padding(20).card()

@@ -25,7 +25,7 @@ enum RecordingFavorite {
                 try marker.write(to: file, options: .withoutOverwriting)
             } else {
                 guard isMarked(in: [file]), unlink(file.path) == 0 else {
-                    throw RecordingError.invalid("즐겨찾기 표시 파일을 확인하고 목록을 새로 고치세요.")
+                    throw RecordingError.invalid("고정 표시 파일을 확인하고 목록을 새로 고치세요.")
                 }
             }
         }
