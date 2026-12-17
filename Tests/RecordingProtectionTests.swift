@@ -155,11 +155,10 @@ struct RecordingProtectionTests {
         let renamed = try await store.rename(original, to: "시연 점검")
         let folder = renamed.folder
         #expect(try RecordingDestination.RetryTarget.read(in: folder) == marker)
-        let range = RecordingRange(name: "일정", start: 1, end: 4)
-        _ = try RecordingRanges.updating(range, in: folder, duration: 5)
+        try Data("[]".utf8).write(to: folder.appendingPathComponent(RecordingRanges.fileName))
         try Data("[00:02] 확인".utf8).write(to: folder.appendingPathComponent(MeetingDocuments.transcriptName))
         try Data("## 결정 사항\n- 승인".utf8).write(to: folder.appendingPathComponent(MeetingDocuments.minutesName))
-        try Data("[]".utf8).write(to: folder.appendingPathComponent(MeetingTransmissionLog.fileName))
+        try Data("[]".utf8).write(to: folder.appendingPathComponent(MeetingDocuments.legacyAIEventsName))
         try Data("{}".utf8).write(to: folder.appendingPathComponent(MeetingMinutesHistory.fileName))
         let expected = try fm.contentsOfDirectory(atPath: folder.path)
             .filter { $0 != RecordingDestination.RetryTarget.fileName }
@@ -178,7 +177,6 @@ struct RecordingProtectionTests {
         let restored = try RecordingStore.recording(in: published)
         #expect(restored.audio.lastPathComponent == "시연 점검.m4a")
         #expect(restored.createdAt == original.createdAt)
-        #expect(try RecordingRanges.read(in: published) == [range])
     }
 
     @Test func retryNeverMovesUnknownFilesOrOverwritesExistingRecordings() async throws {
@@ -281,22 +279,7 @@ struct RecordingProtectionTests {
         #expect(alerts == [false, true, false, true, false, true, false, true, false, false, false, true])
     }
 
-    @Test func skipOnlyLongContinuousSilenceWithMargins() {
-        var silence = PlaybackSilence()
-        silence.observe(start: 0, end: 1.9, peak: 0)
-        silence.observe(start: 1.9, end: 2.1, peak: 0.1)
-        silence.observe(start: 2.1, end: 5, peak: 0.001)
-        silence.observe(start: 8, end: 11, peak: 0)
-        silence.close()
-        #expect(silence.target(at: 0.4) == nil)
-        #expect(silence.target(at: 2.2) == nil)
-        #expect(silence.target(at: 3.3) == 4.75)
-        #expect(silence.target(at: 4.75) == nil)
-        #expect(silence.target(at: 6) == nil)
-        #expect(silence.target(at: 9) == 10.75)
-    }
-
-    @Test func waveformCollectsSilenceWhileDecodingOnce() async throws {
+    @Test func waveformDecodesFixedBinsAndZoomedDetail() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
         defer { try? FileManager.default.removeItem(at: url) }
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
@@ -309,9 +292,10 @@ struct RecordingProtectionTests {
         }
         let result = try await RecordingWaveform.analyze(url, duration: 5)
         #expect(result.peaks.count == 900)
-        #expect(result.silence.target(at: 0.3) == nil)
-        let target = try #require(result.silence.target(at: 2))
-        #expect(abs(target - 3.75) < 0.03)
-        #expect(result.silence.target(at: 4.25) == nil)
+        // 1~4초는 무음이다. 확대 구간만 읽어도 같은 위치에서 진폭이 바뀌어야 한다.
+        let detail = try await RecordingWaveform.detail(url, from: 0.5, to: 1.5, bins: 100)
+        #expect(detail.count == 100)
+        #expect(detail[..<45].allSatisfy { abs($0 - 0.2) < 0.01 })
+        #expect(detail[55...].allSatisfy { $0 == 0 })
     }
 }

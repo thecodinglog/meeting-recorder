@@ -3,7 +3,7 @@ import Testing
 @testable import MeetingRecorder
 
 struct TranscriptPlaybackTests {
-    @Test func clickedLineUsesLocalTimeAndThreeSecondLead() throws {
+    @Test func clickedLineUsesLocalTimeAndStartsAtThatLine() throws {
         let index = try TranscriptPlayback(segments: [
             .init(start: 1, end: 2, speaker: "화자1", text: "편집 전"),
             .init(start: 15.2, end: 18, speaker: "화자1", text: "확인"),
@@ -12,7 +12,9 @@ struct TranscriptPlaybackTests {
         ], offset: 10, duration: 8)
         #expect(index.cues.map(\.text) == ["처음", "확인"])
         #expect(index.cues[0].playFrom == 0)
-        #expect(abs(index.cues[1].playFrom - 2.2) < 0.001)
+        #expect(abs(index.cues[1].playFrom - 5.2) < 0.001)
+        // 누른 발화가 곧바로 현재 발화가 되어야 작은 버튼이 일시정지로 바뀐다.
+        #expect(TranscriptPlayback.current(in: index.cues, at: index.cues[1].playFrom) == 1)
         #expect(TranscriptPlayback.current(in: index.cues, at: 0) == 2)
         #expect(TranscriptPlayback.current(in: index.cues, at: 1) == nil)
         #expect(TranscriptPlayback.current(in: index.cues, at: 5.3) == 1)

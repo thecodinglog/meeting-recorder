@@ -83,7 +83,6 @@ struct MeetingCaptureList: View {
             HStack {
                 Label("화면 캡처 \(library.captures.count)장", systemImage: "camera").font(.headline)
                 Spacer()
-                Text("누르면 캡처한 시점으로 이동합니다.").font(.caption).foregroundStyle(.secondary)
             }
             ScrollViewReader { scroll in
                 ScrollView(.horizontal) {
@@ -166,7 +165,7 @@ struct MeetingCapturePicker: View {
                     ForEach(captures) { capture in item(capture) }
                 }.padding(.bottom, 8)
             }.frame(height: 112)
-            Text("이미지 안의 이름·전화번호 등은 자동으로 가려지지 않습니다. 보내면 안 되는 캡처는 눌러서 빼세요. 두 번 누르면 크게 볼 수 있습니다. 한 번에 \(MeetingCaptures.sendLimit)장까지 보냅니다.")
+            Text("이미지 속 개인정보는 가려지지 않습니다.")
                 .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         }
     }

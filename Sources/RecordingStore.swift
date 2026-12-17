@@ -406,7 +406,6 @@ actor RecordingStore {
             }
             try fm.removeItem(at: derived)
         }
-        try RecordingRanges.trim(in: stage, start: start, end: end)
         try MeetingCaptures.trim(in: stage, start: start, end: end)
         try writeInfo(for: recording, title: recording.title, audioFile: mainName, in: stage,
                       offset: includingTracks ? 0 : recording.mainOffset + start,

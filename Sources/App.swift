@@ -374,10 +374,7 @@ struct PanelView: View {
                 .keyboardShortcut("p")
                 .controlSize(.large)
             }
-            if recorder.isPaused {
-                Text("일시정지 중에는 회의 소리와 마이크 소리를 저장하지 않습니다.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            } else if recorder.isRecording {
+            if recorder.isRecording, !recorder.isPaused {
                 MeterReader(meter: recorder.meter, live: revealed) { _, system, mic in
                     LevelCard(system: system, microphone: mic, microphoneIncluded: Binding(
                         get: { recorder.microphoneIncluded }, set: recorder.setMicrophoneIncluded),

@@ -75,14 +75,10 @@ final class RecordingLibrary: ObservableObject {
     @Published private(set) var waveform: [Float] = []
     @Published var playbackRate: Float = 1 {
         didSet {
-            if isPlaying, speakerSample == nil, previewEnd == nil, !startingRange { player?.rate = playbackRate }
+            if isPlaying, speakerSample == nil, previewEnd == nil { player?.rate = playbackRate }
         }
     }
-    @Published var skipSilence = false
-    private var silence = PlaybackSilence()
     @Published private(set) var captures: [MeetingCapture] = []
-    @Published private(set) var ranges: [RecordingRange] = []
-    @Published private(set) var repeatingRange: RecordingRange?
     @Published private(set) var isLoadingWaveform = false
     var onChange: ((SavedRecording, SavedRecording) -> Void)?
     var beforeFolderChange: (() throws -> Void)?
@@ -107,7 +103,6 @@ final class RecordingLibrary: ObservableObject {
     private let playbackMuted: Bool
     private let waveformCache: WaveformCache?
     private var history: PlaybackHistory
-    private var startingRange = false
     private var termination: AnyCancellable?
 
     init(baseFolder: URL, folders: [URL]? = nil, automaticMaintenance: Bool = true, playbackMuted: Bool = false,
@@ -253,8 +248,6 @@ final class RecordingLibrary: ObservableObject {
             let length = metadata.duration
             canCreateCompactAudio = metadata.canCreateCompactAudio
             duration = length
-            do { ranges = try RecordingRanges.read(in: item.folder).compactMap { $0.playable(in: length) } }
-            catch { message = "중요 구간을 열지 못했습니다. \(error.localizedDescription)" }
             trimStart = 0
             trimEnd = length
             let player = AVPlayer(url: item.audio)
@@ -268,17 +261,13 @@ final class RecordingLibrary: ObservableObject {
                 [weak self, weak player] time in
                 Task { @MainActor in
                     guard let self, self.player === player, self.isPlaying, !self.isPreparingSample,
-                          !self.scrubbing, !self.startingRange, time.seconds.isFinite else { return }
+                          !self.scrubbing, time.seconds.isFinite else { return }
                     self.position = min(max(time.seconds, 0), self.duration)
-                    if self.repeatingRange != nil { return }
                     if let end = self.previewEnd, time.seconds >= end {
                         self.pause()
                         self.seekPlayer(to: end)
                     } else if self.previewEnd == nil {
                         self.history.update(self.position, duration: self.duration)
-                        if self.skipSilence, let target = self.silence.target(at: time.seconds) {
-                            self.seek(to: target)
-                        }
                     }
                 }
             }
@@ -286,11 +275,7 @@ final class RecordingLibrary: ObservableObject {
                                                                  object: player.currentItem, queue: .main) { [weak self, weak player] _ in
                 Task { @MainActor in
                     guard let self, let player, self.player === player, self.isPlaying,
-                          !self.isPreparingSample, !self.startingRange else { return }
-                    if let range = self.repeatingRange {
-                        self.startRange(range, player: player)
-                        return
-                    }
+                          !self.isPreparingSample else { return }
                     if self.previewEnd == nil {
                         self.position = self.duration
                         self.history.update(0, duration: self.duration)
@@ -321,7 +306,6 @@ final class RecordingLibrary: ObservableObject {
             waveformTask = nil
             isLoadingWaveform = false
             waveform = []
-            silence = PlaybackSilence()
         } else if waveformRequested {
             requestWaveform()
         }
@@ -340,7 +324,6 @@ final class RecordingLibrary: ObservableObject {
         waveformTask = Task { [weak self, waveformCache] in
             let analysis = try? await RecordingWaveform.analyze(item, duration: duration, cache: waveformCache)
             guard !Task.isCancelled, let self, self.selectionGeneration == generation else { return }
-            self.silence = analysis?.silence ?? PlaybackSilence()
             self.waveform = analysis?.peaks ?? []
             self.isLoadingWaveform = false
             self.waveformTask = nil
@@ -360,11 +343,6 @@ final class RecordingLibrary: ObservableObject {
         history.flush()
         sampleRequest = UUID()
         player?.pause()
-        if repeatingRange != nil {
-            player?.currentItem?.forwardPlaybackEndTime = .invalid
-            repeatingRange = nil
-            startingRange = false
-        }
         isPlaying = false
         isPreparingSample = false
         previewEnd = nil
@@ -373,7 +351,7 @@ final class RecordingLibrary: ObservableObject {
 
     func seek(to seconds: Double) {
         guard player != nil, duration > 0, seconds.isFinite else { return }
-        if speakerSample != nil || repeatingRange != nil { pause() }
+        if speakerSample != nil { pause() }
         seekPlayer(to: seconds)
         if previewEnd == nil { history.update(position, duration: duration) }
     }
@@ -393,7 +371,7 @@ final class RecordingLibrary: ObservableObject {
     func scrubbingChanged(_ editing: Bool) {
         if editing {
             // 화자 미리듣기 중 직접 탐색하면 해당 샘플 재생을 끝낸다.
-            resumeAfterScrubbing = isPlaying && speakerSample == nil && repeatingRange == nil
+            resumeAfterScrubbing = isPlaying && speakerSample == nil
             resumePreviewEnd = previewEnd
             pause()
             scrubbing = true
@@ -448,48 +426,6 @@ final class RecordingLibrary: ObservableObject {
                 self.isPlaying = true
             }
         }
-    }
-
-    func playRange(_ range: RecordingRange) {
-        guard !isBusy, !isLoading, let player, let range = range.playable(in: duration) else { return }
-        pause()
-        repeatingRange = range
-        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: range.end, preferredTimescale: 48_000)
-        isPlaying = true
-        startRange(range, player: player)
-    }
-
-    // AVPlayer가 B에서 정지할 때만 A로 이동한다. 반복용 고빈도 타이머가 필요 없다.
-    private func startRange(_ range: RecordingRange, player: AVPlayer) {
-        startingRange = true
-        position = range.start
-        let request = UUID()
-        sampleRequest = request
-        player.seek(to: CMTime(seconds: range.start, preferredTimescale: 48_000),
-                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-            Task { @MainActor in
-                guard let self, let player, self.player === player, self.sampleRequest == request,
-                      self.repeatingRange == range else { return }
-                guard finished else { self.pause(); return }
-                self.startingRange = false
-                player.playImmediately(atRate: self.playbackRate)
-            }
-        }
-    }
-
-    @discardableResult
-    func saveRange(_ range: RecordingRange, removing: Bool = false) -> Bool {
-        guard let selected, canModify(selected), !isBusy, !isLoading else { return false }
-        do {
-            guard !RecordingRecovery.isPending(in: selected.folder),
-                  try RecordingStore.recording(in: selected.folder) == selected else {
-                throw RecordingError.invalid("복구를 마치고 녹음 목록을 새로 고친 뒤 다시 시도하세요.")
-            }
-            ranges = try RecordingRanges.updating(range, removing: removing, in: selected.folder, duration: duration)
-                .compactMap { $0.playable(in: duration) }
-            if repeatingRange?.id == range.id { pause() }
-            return true
-        } catch { message = error.localizedDescription; return false }
     }
 
     var validTrim: Bool {
@@ -778,9 +714,7 @@ final class RecordingLibrary: ObservableObject {
         waveformTask?.cancel()
         waveformTask = nil
         waveform = []
-        silence = PlaybackSilence()
         captures = []
-        ranges = []
         isLoadingWaveform = false
         if let observer { player?.removeTimeObserver(observer) }
         observer = nil

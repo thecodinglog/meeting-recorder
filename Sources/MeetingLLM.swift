@@ -250,20 +250,20 @@ enum MeetingLLM {
         return result
     }
 
-    static func generate(payload: MeetingPayload, redactor: MeetingRedactor? = nil, log: MeetingTransmissionLog,
+    static func generate(payload: MeetingPayload, redactor: MeetingRedactor? = nil, provider: MeetingLLMProvider, model: String,
                          progress: @escaping @Sendable (String) async -> Void) async throws -> String {
-        let status = await status(log.provider)
+        let status = await status(provider)
         guard status.ready, let executable = status.executable else { throw RecordingError.invalid(status.detail) }
-        return try await compose(payload: payload, redactor: redactor, log: log, progress: progress) { prompt, images in
-            try await request(prompt, images: images, provider: log.provider, model: log.model, executable: executable)
+        return try await compose(payload: payload, redactor: redactor, progress: progress) { prompt, images in
+            try await request(prompt, images: images, provider: provider, model: model, executable: executable)
         }
     }
 
-    static func compose(payload: MeetingPayload, redactor: MeetingRedactor? = nil, log: MeetingTransmissionLog? = nil,
+    static func compose(payload: MeetingPayload, redactor: MeetingRedactor? = nil,
                         progress: @escaping @Sendable (String) async -> Void,
                         send: (String, [MeetingAttachment]) async throws -> String) async throws -> String {
-        func transmit(_ kind: MeetingTransmissionLog.Kind, _ text: String, images: [MeetingAttachment] = []) async throws -> String {
-            if let log { return try await log.track(kind, images: images.count) { try await send(text, images) } }
+        func transmit(_ text: String, images: [MeetingAttachment] = []) async throws -> String {
+            try Task.checkCancellation()
             return try await send(text, images)
         }
         let roster = payload.roster, request = payload.request
@@ -275,7 +275,7 @@ enum MeetingLLM {
             for (index, part) in parts.enumerated() {
                 try Task.checkCancellation()
                 await progress("전사 정리 중… \(index + 1)/\(parts.count)")
-                let response = try await transmit(.partial, """
+                let response = try await transmit("""
                 회의 전사의 일부를 정리하세요. 사실, 논의, 결정, 할 일(담당자·기한), 미확인 사항을 구분하고 근거 시각을 유지하세요.
                 제공된 부분에 없는 내용은 만들지 마세요. 최종 회의록에 필요한 정보를 빠뜨리지 말고 중복 표현만 줄이세요.
                 사용자 요청: \(request)
@@ -294,7 +294,7 @@ enum MeetingLLM {
         }
         try Task.checkCancellation()
         await progress("회의록 작성 중…")
-        return try await transmit(.minutes, """
+        return try await transmit("""
         회의 제목: \(payload.title)
         사용자 추가 요청: \(request.isEmpty ? "없음" : request)
         화자 정보:\n\(roster)

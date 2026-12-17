@@ -177,56 +177,133 @@ struct RecordingSidebar: View {
     }
 
     private func row(_ item: SavedRecording, source: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(verbatim: item.title).font(.headline).lineLimit(2)
-                Spacer(minLength: 0)
-                favoriteButton(item)
-                    .labelStyle(.iconOnly).buttonStyle(.plain)
-                    .foregroundStyle(item.favorite ? Color.orange : Color.secondary)
-            }
-            if !source.isEmpty {
-                Text(source).font(.caption).foregroundStyle(.secondary)
-            }
-            if let job = overview.folders[item.folder]?.transcript, let queue {
-                RecordingJobLabel(job: job, queue: queue)
-            } else if item.transcriptOutdated {
-                Label("다시 전사 필요", systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary)
-            } else if library.transcriptByFolder[item.folder] != nil {
-                Label("전사 완료", systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
-            }
-            if let job = overview.folders[item.folder]?.minutes, let queue {
-                RecordingJobLabel(job: job, queue: queue)
-            }
-            HStack(spacing: 6) {
-                Text(item.createdAt.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: "ko_KR"))))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 0)
-                if let transcript = library.transcriptByFolder[item.folder] {
-                    documentButton(transcript, icon: "text.alignleft", title: "전사 열기", for: item)
-                }
-                if library.minutesFolders.contains(item.folder) {
-                    documentButton(item.folder.appendingPathComponent(MeetingDocuments.minutesName),
-                                   icon: "doc.text", title: "회의록 열기", for: item)
-                }
-                documentButton(item.folder, icon: "folder", title: "녹음 폴더 열기", for: item)
-            }
-        }
-        .padding(.vertical, 6).tag(item.id)
+        let jobs = overview.folders[item.folder]
+        return RecordingRow(
+            item: item, source: source,
+            transcript: library.transcriptByFolder[item.folder],
+            hasMinutes: library.minutesFolders.contains(item.folder),
+            transcriptJob: jobs?.transcript.flatMap { $0.status == .completed ? nil : $0 },
+            minutesJob: jobs?.minutes.flatMap { $0.status == .completed ? nil : $0 },
+            queue: queue
+        ) { favoriteButton(item) }
+        .tag(item.id)
     }
 
     private func favoriteButton(_ item: SavedRecording) -> some View {
-        let title = item.favorite ? "즐겨찾기 해제" : "즐겨찾기 추가 · 상단 고정"
-        return Button(title, systemImage: item.favorite ? "star.fill" : "star") {
+        let title = item.favorite ? "고정 해제" : "상단 고정"
+        return Button(title, systemImage: item.favorite ? "pin.fill" : "pin") {
             library.setFavorite(item, enabled: !item.favorite)
         }
         .disabled(library.isBusy || library.isLoading || overview.folders[item.folder]?.pending == true)
         .help(title).accessibilityLabel("\(item.title) \(title)")
     }
+}
 
-    private func documentButton(_ url: URL, icon: String, title: String, for item: SavedRecording) -> some View {
-        Button { NSWorkspace.shared.open(url) } label: { Image(systemName: icon) }
-            .buttonStyle(DocumentButtonStyle()).help(title)
+/// 목록 한 줄. 자주 보는 정보만 남기고 폴더·고정 버튼은 마우스를 올렸을 때 보인다.
+private struct RecordingRow<Pin: View>: View {
+    let item: SavedRecording
+    let source: String
+    let transcript: URL?
+    let hasMinutes: Bool
+    let transcriptJob: RecordingQueueOverview.Job?
+    let minutesJob: RecordingQueueOverview.Job?
+    let queue: TranscriptionQueue?
+    @ViewBuilder let pin: () -> Pin
+    @State private var hovered = false
+
+    private var symbol: String { hasMinutes ? "doc.text.fill" : transcript != nil ? "text.alignleft" : "waveform" }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.07))
+                .frame(width: 32, height: 32)
+                .overlay(Image(systemName: symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(verbatim: item.title)
+                        .font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if item.favorite || hovered {
+                        pin()
+                            .labelStyle(.iconOnly).buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(item.favorite ? Color.orange : Color.secondary)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(Self.date(item.createdAt))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let transcript {
+                        icon("text.alignleft", title: "전사 열기") { NSWorkspace.shared.open(transcript) }
+                    }
+                    if hasMinutes {
+                        icon("doc.text", title: "회의록 열기") {
+                            NSWorkspace.shared.open(item.folder.appendingPathComponent(MeetingDocuments.minutesName))
+                        }
+                    }
+                    if hovered {
+                        icon("folder", title: "녹음 폴더 열기") { NSWorkspace.shared.open(item.folder) }
+                    }
+                }
+                if !source.isEmpty {
+                    Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                if let transcriptJob, let queue {
+                    RecordingJobLabel(job: transcriptJob, queue: queue)
+                } else if item.transcriptOutdated {
+                    Label("다시 전사 필요", systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary)
+                }
+                if let minutesJob, let queue {
+                    RecordingJobLabel(job: minutesJob, queue: queue)
+                }
+            }
+        }
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+    }
+
+    private func icon(_ name: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: name) }
+            .buttonStyle(RowIconButtonStyle())
+            .help(title)
             .accessibilityLabel("\(item.title) \(title)")
+    }
+
+    /// 오늘·어제는 시각만, 올해는 월·일과 시각, 그 전은 날짜만 보여 준다.
+    static func date(_ date: Date, now: Date = .now, calendar: Calendar = .current) -> String {
+        let locale = Locale(identifier: "ko_KR")
+        let time = date.formatted(.dateTime.hour().minute().locale(locale))
+        if calendar.isDate(date, inSameDayAs: now) { return "오늘 \(time)" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
+            return "어제 \(time)"
+        }
+        if calendar.isDate(date, equalTo: now, toGranularity: .year) {
+            return "\(date.formatted(.dateTime.month().day().locale(locale))) \(time)"
+        }
+        return date.formatted(.dateTime.year().month().day().locale(locale))
+    }
+}
+
+/// 테두리 없이 아이콘만 두고 마우스를 올리면 옅은 배경을 깐다.
+private struct RowIconButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { HoverIcon(configuration: configuration) }
+
+    private struct HoverIcon: View {
+        let configuration: ButtonStyle.Configuration
+        @State private var hovered = false
+        var body: some View {
+            configuration.label
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(hovered ? Color.primary : Color.secondary)
+                .frame(width: 22, height: 20)
+                .background(RoundedRectangle(cornerRadius: 5)
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.18 : hovered ? 0.1 : 0)))
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 }
+        }
     }
 }

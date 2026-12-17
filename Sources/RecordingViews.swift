@@ -65,9 +65,6 @@ struct RecordingPlayerCard: View {
                     Text(RecordingLibrary.time(library.duration))
                 }
                 .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-            } else {
-                Text("녹음이 끝나면 여기서 바로 재생할 수 있어요.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             if compact, let message = library.message {
                 Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -126,11 +123,8 @@ struct RecordingsView: View {
                                 .id(selected.id)
                         }
                         MeetingWorkflowView(notes: notes, recorder: recorder, library: library, recording: selected)
-                        Text("자르기 전 원본은 녹음 저장 위치의 ‘백업’ 폴더에 ZIP으로 30일 동안 보관됩니다.")
-                            .font(.caption).foregroundStyle(.secondary)
                     } else {
-                        ContentUnavailableView("녹음을 선택하세요", systemImage: "waveform",
-                            description: Text("⌘ 키로 여러 녹음을, ⇧ 키로 연속된 녹음을 선택할 수 있습니다."))
+                        ContentUnavailableView("녹음을 선택하세요", systemImage: "waveform")
                     }
                     if let reason = recorder.transcriptionQueue.waitingReason {
                         Label(reason, systemImage: "pause.circle").foregroundStyle(.secondary)

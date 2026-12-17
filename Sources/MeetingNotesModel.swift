@@ -182,7 +182,6 @@ struct MeetingMinutesRequest {
         let transcript = MeetingDocuments.fingerprint(document)
         let profiles = try MeetingDocuments.readProfiles(for: document, in: folder, transcriptFingerprint: transcript)
         let privacy: MeetingPrivacyStatus = review.map { $0.original == $0.approved ? .reviewed : .masked } ?? .original
-        let log = MeetingTransmissionLog(folders: [folder], provider: provider, model: model, privacy: privacy)
         let images = try MeetingAttachment.load(captures, in: folder)
         let text: String
         if let review {
@@ -190,14 +189,13 @@ struct MeetingMinutesRequest {
             let redactor = try MeetingRedactor(review.rules, profiles: profiles)
             let payload = try review.validated(original, using: redactor)
             try Task.checkCancellation()
-            text = try await MeetingLLM.generate(payload: payload, redactor: redactor, log: log, progress: progress)
+            text = try await MeetingLLM.generate(payload: payload, redactor: redactor, provider: provider, model: model, progress: progress)
         } else if let generator {
-            text = try await log.track(.minutes) {
-                try await generator(document, profiles, provider, model, extraRequest, progress)
-            }
+            try Task.checkCancellation()
+            text = try await generator(document, profiles, provider, model, extraRequest, progress)
         } else {
             let payload = MeetingPayload(document: document, profiles: profiles, request: extraRequest, images: images)
-            text = try await MeetingLLM.generate(payload: payload, log: log, progress: progress)
+            text = try await MeetingLLM.generate(payload: payload, provider: provider, model: model, progress: progress)
         }
         try Task.checkCancellation()
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

@@ -168,16 +168,14 @@ struct MeetingCaptureTests {
         #expect(other.payload.fingerprint != reviewed.payload.fingerprint)
 
         var sent: [(String, Int)] = []
-        let log = MeetingTransmissionLog(folders: [root], provider: .claude, model: "", privacy: .masked)
         let redactor = try MeetingRedactor(MeetingPrivacy(), profiles: [])
-        _ = try await MeetingLLM.compose(payload: reviewed.payload, redactor: redactor, log: log, progress: { _ in }) { prompt, images in
+        _ = try await MeetingLLM.compose(payload: reviewed.payload, redactor: redactor, progress: { _ in }) { prompt, images in
             sent.append((prompt, images.count))
             return "요약"
         }
         #expect(sent.map(\.1) == [0, 0, 1])
         #expect(sent.last?.0.contains("이미지 1: [00:01:05]") == true)
         #expect(sent.dropLast().allSatisfy { !$0.0.contains("이미지 1") })
-        #expect(try MeetingTransmissionLog.events(in: root).map(\.images) == [1, nil, nil])
 
         // 확인한 뒤 파일이 바뀌면 전송하지 않는다.
         try Data("바뀜".utf8).write(to: root.appendingPathComponent(second.file))

@@ -84,7 +84,7 @@ struct RecordingStoreTests {
         #expect(finished.open(renamed, duration: 4) == 0)
     }
 
-    @Test @MainActor func reopenedLibraryKeepsRangeEditsAndResetsHistoryAfterTrimming() async throws {
+    @Test @MainActor func reopenedLibraryResetsHistoryAfterTrimming() async throws {
         let f = try RecordingFixture()
         defer { f.remove() }
         let suite = "PlaybackLibraryTests.\(UUID().uuidString)"
@@ -93,25 +93,10 @@ struct RecordingStoreTests {
         @MainActor func newLibrary() -> RecordingLibrary {
             RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true, resumeDefaults: defaults)
         }
-        var range = RecordingRange(name: "질문", start: 0.25, end: 2.5)
-        let outside = RecordingRange(name: "기타", start: 0, end: 0.75)
         do {
             let library = newLibrary()
             await library.refresh()
             library.seek(to: 1.25)
-            library.pause()
-            #expect(library.saveRange(range))
-            #expect(library.saveRange(outside))
-            library.playRange(range)
-            #expect(library.repeatingRange == range)
-            #expect(library.position == range.start)
-            range.name = "질문과 답변"
-            range.end = 2.75
-            #expect(library.saveRange(range))
-            #expect(!library.isPlaying && library.repeatingRange == nil)
-            library.playSample(.init(start: 2, end: 2.8, speaker: "화자", text: "질문"))
-            library.playRange(range)
-            #expect(library.speakerSample == nil)
             library.pause()
             library.trimStart = 0.3
             library.trimEnd = 0.8
@@ -127,26 +112,16 @@ struct RecordingStoreTests {
         let reopened = newLibrary()
         await reopened.refresh()
         #expect(reopened.position == 1.25)
-        #expect(reopened.ranges == [outside, range])
         reopened.trimStart = 1
         reopened.trimEnd = 3
         try #require(await reopened.trim(includingTracks: false))
         #expect(reopened.position == 0)
-        range.start = 0
-        range.end = 1.75
-        #expect(reopened.ranges == [range])
         let edited = newLibrary()
         await edited.refresh()
         #expect(edited.position == 0)
-        #expect(edited.ranges == [range])
-        edited.playRange(range)
-        #expect(edited.saveRange(range, removing: true))
-        #expect(edited.repeatingRange == nil && !edited.isPlaying)
-        let folder = try #require(edited.selected?.folder)
-        #expect(try RecordingRanges.read(in: folder).isEmpty)
     }
 
-    @Test @MainActor func mutedPlaybackRepeatsAtBAndNaturalEndClearsResumePosition() async throws {
+    @Test @MainActor func mutedPlaybackNaturalEndClearsResumePosition() async throws {
         let f = try RecordingFixture()
         defer { f.remove() }
         let suite = "PlaybackLoopTests.\(UUID().uuidString)"
@@ -159,26 +134,8 @@ struct RecordingStoreTests {
         let source = try #require(library.selected)
         library.seek(to: 2.25)
         library.pause()
-        library.skipSilence = true
         library.playbackRate = 1.25
-        let range = RecordingRange(name: "두 번 듣기", start: 0.5, end: 1.5)
-        library.playRange(range)
-        // B에 도달한 뒤 A로 돌아가 재생 시계가 다시 진행하는지 확인한다.
-        var firstPass = false
-        var returnedToA = false
-        var secondPass = false
-        let observer = library.clock.$position.sink { value in
-            if value >= 1 { firstPass = true }
-            if firstPass && value < 0.8 { returnedToA = true }
-            if returnedToA && value >= 1 { secondPass = true }
-        }
-        for _ in 0..<60 where !secondPass { try await Task.sleep(for: .milliseconds(100)) }
-        observer.cancel()
-        #expect(secondPass)
-        #expect(library.isPlaying && library.repeatingRange == range)
-        library.pause()
-        #expect(library.repeatingRange == nil)
-        #expect(library.playbackRate == 1.25 && library.skipSilence)
+        #expect(library.playbackRate == 1.25)
         var history = PlaybackHistory(defaults: defaults)
         #expect(history.open(source, duration: library.duration) == 2.25)
         library.seek(to: library.duration - 0.75)
@@ -196,7 +153,6 @@ struct RecordingStoreTests {
         let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
         await library.refresh()
         library.playbackRate = 1.5
-        library.skipSilence = true
         library.togglePlayback()
         #expect(library.isPlaying)
         library.pause()
@@ -204,7 +160,6 @@ struct RecordingStoreTests {
         library.trimEnd = 3
         #expect(await library.trim(includingTracks: false))
         #expect(library.playbackRate == 1.5)
-        #expect(library.skipSilence)
     }
 
     @Test func metadataReadsRejectOversizedFiles() throws {
@@ -454,6 +409,44 @@ struct RecordingStoreTests {
         #expect(TrimTimelineMath.end(90, start: 20, duration: 50) == 50)
     }
 
+    /// 발화 목록에서 문장을 누를 때와 같은 순서로 호출한다.
+    @Test @MainActor func cuePlaybackStartsFromTheSeekedPosition() async throws {
+        let f = try RecordingFixture()
+        defer { f.remove() }
+        let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
+        await library.refresh()
+        defer { library.pause() }
+        for target in [2.0, 0.5] {
+            library.pause()
+            library.seek(to: target)
+            library.togglePlayback()
+            #expect(library.isPlaying)
+            try await Task.sleep(for: .milliseconds(600))
+            #expect(library.isPlaying)
+            #expect(library.position > target + 0.2 && library.position < target + 1, "목표 \(target), 현재 \(library.position)")
+        }
+    }
+
+    @Test func zoomedViewportKeepsAnchorAndStaysInsideRecording() {
+        var viewport = WaveformViewport()
+        #expect(!viewport.zoomed && viewport.span(100) == 100)
+        // 40초 지점을 기준으로 4배 확대하면 그 지점이 화면의 같은 비율 위치에 남는다.
+        viewport.setZoom(4, anchor: 40, duration: 100)
+        #expect(viewport.zoom == 4 && viewport.span(100) == 25)
+        #expect(abs(viewport.start - 30) < 0.001)
+        #expect(abs(viewport.time(at: 514, width: 1_028, duration: 100) - 42.5) < 0.001)
+        #expect(abs(viewport.x(of: 30, width: 1_028, duration: 100) - 14) < 0.001)
+        // 끝을 넘어 이동하지 않고, 화면 너비에 최소 2초는 보인다.
+        viewport.pan(to: 95, duration: 100)
+        #expect(viewport.start == 75)
+        viewport.setZoom(1_000, anchor: 99, duration: 100)
+        #expect(viewport.zoom == 50 && viewport.span(100) == 2)
+        #expect(viewport.end(100) <= 100)
+        viewport.setZoom(0.1, anchor: 10, duration: 100)
+        #expect(!viewport.zoomed && viewport.start == 0)
+        #expect(WaveformViewport.maxZoom(1) == 1)
+    }
+
     @Test @MainActor func playerSupportsPlaybackScrubbingAndRangePreview() async throws {
         let f = try RecordingFixture(); defer { f.remove() }
         let library = RecordingLibrary(baseFolder: f.root, automaticMaintenance: false, playbackMuted: true)
@@ -609,11 +602,9 @@ extension RecordingStoreTests {
             .init(start: 1.1, end: 2.1, speaker: "화자", text: "남긴 구간")
         ], track: .full)
         _ = try MeetingDocuments.saveTranscript(document, in: f.folder)
-        let range = RecordingRange(name: "일정 논의", start: 0.5, end: 3.5)
-        _ = try RecordingRanges.updating(range, in: f.folder, duration: 12)
+        let legacyRanges = Data("[]".utf8)
+        try legacyRanges.write(to: f.folder.appendingPathComponent(RecordingRanges.fileName))
         let item = try await f.store.trim(recording, start: 1, end: 10, includingTracks: includingTracks)
-        let clipped = RecordingRange(id: range.id, name: range.name, start: 0, end: 2.5)
-        #expect(try RecordingRanges.read(in: item.folder) == [clipped])
         #expect(item.transcriptOutdated)
         #expect(!FileManager.default.fileExists(atPath: compact.path))
         #expect(MeetingDocuments.transcriptURL(in: f.folder) == nil)
@@ -638,7 +629,8 @@ extension RecordingStoreTests {
         #expect(process.terminationStatus == 0)
         #expect(try Data(contentsOf: restored.appendingPathComponent(f.folder.lastPathComponent)
             .appendingPathComponent(RecordingStore.compactAudioName)) == old)
-        #expect(try RecordingRanges.read(in: restored.appendingPathComponent(f.folder.lastPathComponent)) == [range])
+        #expect(try Data(contentsOf: restored.appendingPathComponent(f.folder.lastPathComponent)
+            .appendingPathComponent(RecordingRanges.fileName)) == legacyRanges)
         _ = try await f.store.createCompactAudio(for: item)
         #expect(abs(try await RecordingStore.duration(compact) - 9) < 0.1)
     }
