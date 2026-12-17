@@ -267,24 +267,6 @@ struct RecordingTimeline: View {
                     }.allowsHitTesting(false)
                 }
                 if !handles, library.duration > 0 {
-                    ForEach(visibleBookmarks(width: usable)) { bookmark in
-                        Button {
-                            library.pause()
-                            library.seek(to: bookmark.time)
-                            library.togglePlayback()
-                        } label: {
-                            Image(systemName: "bookmark.fill")
-                                .foregroundStyle(.orange)
-                                .frame(width: 16, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("\(RecordingLibrary.time(bookmark.time)) \(bookmark.note)")
-                        .accessibilityLabel("책갈피 재생 \(RecordingLibrary.time(bookmark.time)) \(bookmark.note)")
-                        .position(x: 14 + CGFloat(bookmark.time / duration) * usable, y: 10)
-                    }
-                }
-                if !handles, library.duration > 0 {
                     ForEach(visibleCaptures(width: usable)) { capture in
                         Button {
                             library.pause()
@@ -313,15 +295,6 @@ struct RecordingTimeline: View {
             .coordinateSpace(name: "recordingTrim")
         }
         .frame(height: height)
-    }
-
-    /// 같은 위치에 겹치는 표시는 하나만 그린다. 전체 항목은 책갈피 목록에 남는다.
-    private func visibleBookmarks(width: CGFloat) -> [RecordingBookmark] {
-        var occupied = Set<Int>()
-        return library.bookmarks.filter { mark in
-            guard mark.time >= 0, mark.time < library.duration else { return false }
-            return occupied.insert(Int(mark.time / library.duration * Double(width) / 16)).inserted
-        }
     }
 
     private func visibleCaptures(width: CGFloat) -> [MeetingCapture] {

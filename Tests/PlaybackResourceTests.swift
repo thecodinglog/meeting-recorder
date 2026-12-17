@@ -3,15 +3,6 @@ import Testing
 @testable import MeetingRecorder
 
 struct PlaybackResourceTests {
-    @Test @MainActor func memoEditsUpdateSearchWithoutRebuildingPlaybackCues() {
-        let folder = URL(fileURLWithPath: "/선택", isDirectory: true)
-        let library = RecordingLibrary(baseFolder: folder, automaticMaintenance: false)
-        let previous = library.documentRevision
-        library.memoDidChange(in: folder)
-        #expect(library.documentChanges(since: previous) == [folder])
-        #expect(library.documentChanges(since: previous, includingMemos: false) == [])
-    }
-
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let recording: SavedRecording
@@ -83,7 +74,9 @@ struct PlaybackResourceTests {
             try file.write(from: buffer)
         }
         let first = try await RecordingWaveform.analyze(f.recording, duration: 5, cache: f.cache)
-        #expect(abs(first.silence.longSilenceSeconds - 3) < 0.03)
+        // 건너뛰기 구간의 앞뒤 여유(0.25초씩)를 더하면 실제 무음 길이가 된다.
+        let quiet = first.silence.ranges.reduce(0.0) { $0 + ($1.upperBound - $1.lowerBound) + 0.5 }
+        #expect(abs(quiet - 3) < 0.03)
         let file = try #require(f.files().first)
         let stamp = try #require(RecordingSpace.File(file))
         let bytes = try Data(contentsOf: file)

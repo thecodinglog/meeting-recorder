@@ -85,7 +85,6 @@ struct RecordingsView: View {
     @State private var confirmTrim = false
     @State private var manageSpace = false
     @State private var showRecovery = false
-    @State private var manageProjects = false
     @State private var editing = false
     @Environment(\.openWindow) private var openWindow
     @State private var selection: Set<URL>
@@ -123,19 +122,8 @@ struct RecordingsView: View {
                                                    editingUnavailable: recorder.hasPendingWork(in: selected.folder))
                                     .id(selected.id)
                             }
-                            if let quality = library.quality {
-                                RecordingQualityView(library: library, report: quality).id(selected.id)
-                            }
-                            MeetingMemoView(library: library, recording: selected).id(selected.id)
-                            RecordingBookmarkList(library: library)
-                                .id(selected.id)
-                                .disabled(library.isBusy || recorder.hasPendingWork(in: selected.folder))
                             TranscriptPlaybackView(library: library, notes: notes, recording: selected, libraryQuery: query)
                                 .id(selected.id)
-                            if library.duration > 0 {
-                                MeetingStatisticsView(library: library, notes: notes, recording: selected)
-                                    .id(selected.id)
-                            }
                         }
                         MeetingWorkflowView(notes: notes, recorder: recorder, library: library, recording: selected)
                         Text("자르기 전 원본은 녹음 저장 위치의 ‘백업’ 폴더에 ZIP으로 30일 동안 보관됩니다.")
@@ -144,9 +132,7 @@ struct RecordingsView: View {
                         ContentUnavailableView("녹음을 선택하세요", systemImage: "waveform",
                             description: Text("⌘ 키로 여러 녹음을, ⇧ 키로 연속된 녹음을 선택할 수 있습니다."))
                     }
-                    if recorder.transcriptionQueue.isComparing {
-                        Label("회의록 비교 중…", systemImage: "text.badge.checkmark")
-                    } else if let reason = recorder.transcriptionQueue.waitingReason {
+                    if let reason = recorder.transcriptionQueue.waitingReason {
                         Label(reason, systemImage: "pause.circle").foregroundStyle(.secondary)
                     } else if recorder.isTranscribing {
                         TranscriptionProgressView(source: recorder.transcribingSource?.lastPathComponent,
@@ -181,18 +167,12 @@ struct RecordingsView: View {
                 .help("회의록 내보내기")
                 .disabled(library.isBusy || recorder.isSaving || recorder.isRecording || !library.canModify(item))
             }
-            Button("프로젝트 · 할 일", systemImage: "checklist") { manageProjects = true }
-                .disabled(library.isBusy)
-                .help("모든 녹음의 할 일과 프로젝트 보기 · 선택한 녹음에 프로젝트 지정")
             Button("복구함", systemImage: "arrow.counterclockwise.circle") { showRecovery = true }
                 .disabled(library.isBusy || recorder.isSaving || recorder.isRecording)
                 .help("중단된 녹음 복구와 외장 디스크 저장 재시도")
             Button("저장 공간", systemImage: "internaldrive") { manageSpace = true }
                 .disabled(library.isBusy || recorder.isSaving || recorder.isRecording)
             Button("작업 큐", systemImage: "list.bullet.rectangle") { openWindow(id: "transcriptions") }
-        }
-        .sheet(isPresented: $manageProjects) {
-            MeetingManagementView(library: library, recorder: recorder, targets: selection)
         }
         .sheet(isPresented: $manageSpace) { RecordingSpaceView(library: library) }
         .sheet(isPresented: $showRecovery) { RecordingRecoveryView(recorder: recorder, library: library) }

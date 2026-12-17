@@ -14,7 +14,7 @@ struct RecordingProtectionTests {
             try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
             let plan = try RecordingDestination(root: external, name: "회의", protectedRoot: local)
             try audio.write(to: plan.working.appendingPathComponent("전체.m4a"))
-            try RecordingQuality().save(in: plan.working)
+            try Data("[]".utf8).write(to: plan.working.appendingPathComponent(RecordingRanges.fileName))
             return plan
         }
         func retry(_ item: SavedRecording) throws -> RecordingDestination {
@@ -37,7 +37,7 @@ struct RecordingProtectionTests {
         #expect(published == f.final)
         #expect(try RecordingStore.recording(in: published).createdAt == original.createdAt)
         #expect(try Data(contentsOf: published.appendingPathComponent("전체.m4a")) == f.audio)
-        #expect(try RecordingQuality.read(in: published) == RecordingQuality())
+        #expect(FileManager.default.fileExists(atPath: published.appendingPathComponent(RecordingRanges.fileName).path))
         #expect(try RecordingDestination.RetryTarget.read(in: published) == nil)
         #expect(!FileManager.default.fileExists(atPath: plan.working.path))
         let direct = try RecordingDestination(root: f.local, name: "다른 회의", protectedRoot: nil)
@@ -71,7 +71,7 @@ struct RecordingProtectionTests {
             }
         }
         #expect(try Data(contentsOf: plan.working.appendingPathComponent("전체.m4a")) == f.audio)
-        #expect(try RecordingQuality.read(in: plan.working) != nil)
+        #expect(FileManager.default.fileExists(atPath: plan.working.appendingPathComponent(RecordingRanges.fileName).path))
     }
 
     @Test func collisionAndPendingRecoveryKeepBothCopies() async throws {
@@ -155,14 +155,8 @@ struct RecordingProtectionTests {
         let renamed = try await store.rename(original, to: "시연 점검")
         let folder = renamed.folder
         #expect(try RecordingDestination.RetryTarget.read(in: folder) == marker)
-        let memo = try MeetingMemo(text: "수정본 검토", tagInput: "#발표")
-        try memo.save(for: renamed, replacing: MeetingMemo())
         let range = RecordingRange(name: "일정", start: 1, end: 4)
         _ = try RecordingRanges.updating(range, in: folder, duration: 5)
-        let bookmark = RecordingBookmark(time: 2, note: "확인")
-        try RecordingBookmarks.save([bookmark], in: folder)
-        try MeetingProject.assign("설명회", in: folder)
-        try MeetingTaskState(completed: ["준비"], exported: []).save(in: folder)
         try Data("[00:02] 확인".utf8).write(to: folder.appendingPathComponent(MeetingDocuments.transcriptName))
         try Data("## 결정 사항\n- 승인".utf8).write(to: folder.appendingPathComponent(MeetingDocuments.minutesName))
         try Data("[]".utf8).write(to: folder.appendingPathComponent(MeetingTransmissionLog.fileName))
@@ -184,9 +178,7 @@ struct RecordingProtectionTests {
         let restored = try RecordingStore.recording(in: published)
         #expect(restored.audio.lastPathComponent == "시연 점검.m4a")
         #expect(restored.createdAt == original.createdAt)
-        #expect(try MeetingMemo.load(in: published) == memo)
         #expect(try RecordingRanges.read(in: published) == [range])
-        #expect(try RecordingBookmarks.read(in: published) == [bookmark])
     }
 
     @Test func retryNeverMovesUnknownFilesOrOverwritesExistingRecordings() async throws {
@@ -217,14 +209,14 @@ struct RecordingProtectionTests {
         let item = try RecordingStore.recording(in: f.prepare().working)
         let retry = try f.retry(item)
         let marker = try #require(try RecordingDestination.RetryTarget.read(in: item.folder))
-        let updated = addNewFile ? item.folder.appendingPathComponent(MeetingMemo.fileName) : item.audio
+        let updated = addNewFile ? item.folder.appendingPathComponent(RecordingFavorite.fileName) : item.audio
         let content = Data([4, 3, 2, 1])
         await #expect(throws: RecordingError.self) {
             try await retry.publish { _ in try content.write(to: updated, options: .atomic) }
         }
         #expect(try Data(contentsOf: updated) == content)
         #expect(try Data(contentsOf: item.audio) == (addNewFile ? f.audio : content))
-        #expect(try RecordingQuality.read(in: item.folder) == RecordingQuality())
+        #expect(FileManager.default.fileExists(atPath: item.folder.appendingPathComponent(RecordingRanges.fileName).path))
         #expect(try RecordingDestination.RetryTarget.read(in: item.folder) == marker)
         #expect(try Data(contentsOf: f.final.appendingPathComponent("전체.m4a")) == f.audio)
     }
@@ -242,7 +234,7 @@ struct RecordingProtectionTests {
         }
         #expect(try RecordingDestination.RetryTarget.read(in: item.folder) == changed)
         #expect(try Data(contentsOf: item.audio) == f.audio)
-        #expect(try RecordingQuality.read(in: item.folder) == RecordingQuality())
+        #expect(FileManager.default.fileExists(atPath: item.folder.appendingPathComponent(RecordingRanges.fileName).path))
     }
 
     @Test func retryRejectsUndocumentedAudioWhenTheMainFileIsMissing() async throws {
@@ -287,32 +279,6 @@ struct RecordingProtectionTests {
         var state = RecordingAlertState(now: 0)
         let alerts = [40, 29, 25, 9, 6, 4, 3, 1, 0, 2, 39, 8].map { state.updateDisk(minutes: $0) }
         #expect(alerts == [false, true, false, true, false, true, false, true, false, false, false, true])
-    }
-
-    @Test func qualityDetectsGapsAndQuietWhileIgnoringMute() {
-        var meter = RecordingQualityMeter()
-        meter.observe(microphone: false, start: 100, duration: 7, level: 0, muted: false)
-        meter.observe(microphone: true, start: 100, duration: 9, level: 0, muted: true)
-        meter.observe(microphone: false, start: 108, duration: 1, level: 0.2, muted: false)
-        let report = meter.report(withMicrophone: true)
-        #expect(report.events == [.init(kind: .quiet, microphone: false, start: 0, end: 7),
-                                  .init(kind: .gap, microphone: false, start: 7, end: 8)])
-        #expect(report.interruptions == 1)
-        let clipped = report.clipped(from: 3, to: 6)
-        #expect(clipped.interruptions == 0)
-        #expect(clipped.events == [.init(kind: .quiet, microphone: false, start: 0, end: 3)])
-    }
-
-    @Test func qualityFlagsMissingInputAndBoundsDiagnosticStorage() {
-        var meter = RecordingQualityMeter()
-        for i in 0...2_000 {
-            meter.observe(microphone: true, start: Double(i), duration: 0.5, level: 1, muted: false)
-        }
-        let report = meter.report(withMicrophone: true)
-        #expect(report.truncated)
-        #expect(report.events.count == RecordingQuality.limit)
-        #expect(report.interruptions == 2_001)
-        #expect(report.events.contains { !$0.microphone && $0.kind == .gap })
     }
 
     @Test func skipOnlyLongContinuousSilenceWithMargins() {

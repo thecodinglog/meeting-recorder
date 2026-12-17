@@ -47,9 +47,6 @@ struct TranscriptionQueueView: View {
                         Task { await queue.retryPersistence(in: recorder.storage.folders) }
                     }
                 }
-            } else if queue.isComparing {
-                Label("회의를 비교하고 있습니다. 다음 작업은 비교가 끝나면 시작합니다.", systemImage: "arrow.left.arrow.right")
-                    .font(.callout).foregroundStyle(.secondary)
             } else if let reason = queue.waitingReason {
                 HStack {
                     Label(reason, systemImage: "pause.circle").font(.callout).foregroundStyle(.secondary)

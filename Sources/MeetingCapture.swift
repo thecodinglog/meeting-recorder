@@ -375,7 +375,7 @@ final class MeetingWindowCapture: NSObject, ObservableObject {
     }
 
     private func registerShortcut() {
-        // 녹음 중 ⌃⌥⌘C 조합만 등록한다. 책갈피 단축키와 번호로 구분한다.
+        // 녹음 중 ⌃⌥⌘C 조합만 등록한다.
         let target = GetApplicationEventTarget()
         var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let status = InstallEventHandler(target, { _, event, context in

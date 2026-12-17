@@ -263,7 +263,7 @@ extension RecordingRecoveryTests {
         let before = f.folder.appendingPathComponent("전체.m4a")
         try Data([3]).write(to: existing)
         try Data([4]).write(to: before)
-        try RecordingQuality().save(in: f.folder)
+        try Data("[]".utf8).write(to: f.folder.appendingPathComponent(RecordingRanges.fileName))
         let roots: Set<URL> = [f.root.resolvingSymlinksInPath().standardizedFileURL]
         let shelf = await RecoveryShelf.scan(roots: roots)
         let entry = try #require(shelf.entries.first)
@@ -271,7 +271,7 @@ extension RecordingRecoveryTests {
         #expect(RecordingRecovery.isPending(in: f.folder))
         let saved = try await shelf.perform(entry, to: alternate, roots: roots)
         #expect(saved.deletingLastPathComponent().path == alternate.resolvingSymlinksInPath().path)
-        #expect(try RecordingQuality.read(in: saved) != nil)
+        #expect(FileManager.default.fileExists(atPath: saved.appendingPathComponent(RecordingRanges.fileName).path))
         #expect(try Data(contentsOf: existing) == Data([3]))
         #expect(try Data(contentsOf: before) == Data([4]))
         #expect(!RecordingRecovery.isPending(in: f.folder))

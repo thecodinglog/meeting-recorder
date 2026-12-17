@@ -232,16 +232,15 @@ private struct MeetingGenerationSettings: View {
             MeetingTemplatePicker(notes: notes)
             TextField("추가 요청 · 예: 일정과 담당자 중심으로 정리", text: $notes.extraRequest, axis: .vertical)
                 .textFieldStyle(.roundedBorder).lineLimit(1...3)
-            Toggle("이번 작성에 선택한 녹음의 책갈피 시각과 메모 포함", isOn: $notes.includeBookmarks)
             Toggle("화면 캡처를 AI에 함께 보내 회의록에 반영", isOn: $notes.includeCaptures)
                 .help("캡처한 슬라이드와 화면의 용어·수치로 회의록을 보완합니다. 캡처가 없으면 적용되지 않습니다.")
             Toggle("AI에 보내기 전에 개인정보를 가리고 내용 확인", isOn: $notes.privacy.enabled)
                 .help("전화번호·이름 등을 가린 사본을 먼저 보여 주고, 확인한 내용만 보냅니다.")
-            Text("회의록 작성 시 전사, 화자 정보, 템플릿과 추가 요청을 선택한 AI(\(notes.provider.title))로 보냅니다. 책갈피 메모와 화면 캡처는 각 옵션을 켠 경우에만 보냅니다.")
+            Text("회의록 작성 시 전사, 화자 정보, 템플릿과 추가 요청을 선택한 AI(\(notes.provider.title))로 보냅니다. 화면 캡처는 옵션을 켠 경우에만 보냅니다.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .onChange(of: notes.provider) { _, _ in enteringCustomModel = false }
-        .onDisappear { notes.includeBookmarks = false; notes.privacy.enabled = true }
+        .onDisappear { notes.privacy.enabled = true }
     }
 }
 
@@ -269,6 +268,6 @@ struct BatchRecordingWorkflow: View {
             MeetingMinutesButton(recorder: recorder, notes: notes, recordings: recordings,
                                  track: track, maxSpeakers: maxSpeakers)
         }.padding(20).card()
-            .onChange(of: recordings.map(\.id)) { _, _ in notes.includeBookmarks = false; notes.privacy.enabled = true }
+            .onChange(of: recordings.map(\.id)) { _, _ in notes.privacy.enabled = true }
     }
 }

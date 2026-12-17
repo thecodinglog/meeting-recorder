@@ -386,7 +386,6 @@ struct PanelView: View {
                 }
                 .reveal(revealed, index: 3)
                 RecordingAlertBanner(recorder: recorder)
-                LiveBookmarkView(bookmarks: recorder.bookmarks)
                 LiveCaptureView(capture: recorder.windowCapture)
             }
             if recorder.isRecording {
@@ -397,9 +396,7 @@ struct PanelView: View {
 
             RecordingPlayerCard(library: recorder.library, recorder: recorder, compact: true)
 
-            if recorder.transcriptionQueue.isComparing {
-                NoteCard(tint: Theme.blue, progress: true, text: "회의록 비교 중…")
-            } else if let reason = recorder.transcriptionQueue.waitingReason {
+            if let reason = recorder.transcriptionQueue.waitingReason {
                 NoteCard(tint: Theme.blue, systemImage: "pause.circle", text: reason)
             } else if recorder.isTranscribing {
                 NoteCard(tint: Theme.blue, progress: true,
@@ -517,7 +514,6 @@ struct PanelView: View {
         if recorder.isStarting { return "녹음을 준비하고 있어요" }
         if recorder.isRecording { return "회의를 담고 있어요" }
         if recorder.isSaving { return "녹음을 저장하고 있어요" }
-        if recorder.transcriptionQueue.isComparing { return "회의록 비교 중" }
         if let reason = recorder.transcriptionQueue.waitingReason { return reason }
         if recorder.isTranscribing { return "\(recorder.transcriptionQueue.current?.request.kind.title ?? "작업") 중" }
         if let app = watcher.activeApp { return "\(app) 회의 중이에요" }

@@ -73,7 +73,7 @@ private struct TranscriptReader: View {
             } else if expanded {
                 contents
                     .onChange(of: input) { previous, current in
-                        let changes = library.documentChanges(since: previous.revision, includingMemos: false)
+                        let changes = library.documentChanges(since: previous.revision)
                         if current.needsReload(from: previous, changedFolders: changes) {
                             loadGeneration = UUID()
                         }

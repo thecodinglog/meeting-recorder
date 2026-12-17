@@ -4,7 +4,14 @@ struct CorrectionRule: Identifiable, Codable, Equatable {
     let id: UUID
     let source: String
     let replacement: String
-    let project: String
+}
+
+/// 예전에 저장한 규칙의 형식이다. 프로젝트별 규칙은 더 이상 적용하지 않는다.
+private struct StoredCorrectionRule: Decodable {
+    let id: UUID
+    let source: String
+    let replacement: String
+    let project: String?
 }
 
 struct CorrectionDictionary {
@@ -13,20 +20,19 @@ struct CorrectionDictionary {
 
     init(preferences: UserDefaults = .standard) {
         rules = preferences.data(forKey: Self.key).flatMap {
-            try? JSONDecoder().decode([CorrectionRule].self, from: $0)
-        } ?? []
+            try? JSONDecoder().decode([StoredCorrectionRule].self, from: $0)
+        }?.filter { ($0.project ?? "").isEmpty }
+            .map { CorrectionRule(id: $0.id, source: $0.source, replacement: $0.replacement) } ?? []
     }
 
-    mutating func register(_ source: String, as replacement: String, project: String,
-                           preferences: UserDefaults = .standard) throws {
+    mutating func register(_ source: String, as replacement: String, preferences: UserDefaults = .standard) throws {
         let from = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let to = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
         guard [from, to].allSatisfy({ !$0.isEmpty && $0.count <= 100 && $0.rangeOfCharacter(from: .newlines) == nil }),
               from != to else { throw RecordingError.invalid("서로 다른 두 표현을 각각 1~100자로 입력하세요.") }
         var updated = rules
-        let duplicate = updated.firstIndex { $0.source == from && $0.project == project }
-        let rule = CorrectionRule(id: duplicate.map { updated[$0].id } ?? UUID(), source: from,
-                                  replacement: to, project: project)
+        let duplicate = updated.firstIndex { $0.source == from }
+        let rule = CorrectionRule(id: duplicate.map { updated[$0].id } ?? UUID(), source: from, replacement: to)
         if let duplicate { updated[duplicate] = rule } else { updated.append(rule) }
         try save(updated, preferences: preferences)
     }
@@ -44,15 +50,8 @@ struct CorrectionDictionary {
         rules = updated
     }
 
-    func applicable(to project: String) -> [CorrectionRule] {
-        let local = rules.filter { !$0.project.isEmpty && $0.project == project }
-        let overrides = Set(local.map(\.source))
-        return local + rules.filter { $0.project.isEmpty && !overrides.contains($0.source) }
-    }
-
     /// 사용자가 미리보기를 요청할 때만 현재 전사를 한 번 읽는다.
-    func preview(_ document: TranscriptDocument, project: String) async throws -> [TranscriptChange] {
-        let rules = applicable(to: project)
+    func preview(_ document: TranscriptDocument) async throws -> [TranscriptChange] {
         guard !rules.isEmpty else { return [] }
         let matcher = CorrectionMatcher(rules)
         var result: [TranscriptChange] = []

@@ -24,6 +24,7 @@ struct MeetingTransmissionLog: Sendable {
     enum Kind: String, Codable, Sendable {
         case partial = "부분 요약"
         case minutes = "회의록 작성"
+        // 회의 비교는 제거했지만 예전 전송 기록을 읽기 위해 남긴다.
         case comparison = "회의 비교"
     }
 

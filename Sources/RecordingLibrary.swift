@@ -16,13 +16,13 @@ final class RecordingLibrary: ObservableObject {
     @Published private(set) var minutesFolders: Set<URL> = []
     private(set) var transcriptByFolder: [URL: URL] = [:]
     @Published private(set) var documentRevision = UUID()
-    private var revisions: [(previous: UUID, folder: URL, memoOnly: Bool)] = []
+    private var revisions: [(previous: UUID, folder: URL)] = []
 
     /// 연속 갱신은 한 번에 반영한다. 전체 갱신 또는 오래된 버전은 파일 상태를 다시 확인한다.
-    func documentChanges(since revision: UUID, includingMemos: Bool = true) -> Set<URL>? {
+    func documentChanges(since revision: UUID) -> Set<URL>? {
         if revision == documentRevision { return [] }
         guard let index = revisions.firstIndex(where: { $0.previous == revision }) else { return nil }
-        return Set(revisions[index...].compactMap { includingMemos || !$0.memoOnly ? $0.folder : nil })
+        return Set(revisions[index...].map(\.folder))
     }
     private var completedTranscripts: Set<URL> = []
     var isBrowsingRecordings = false
@@ -73,8 +73,6 @@ final class RecordingLibrary: ObservableObject {
     @Published var trimStart: Double = 0
     @Published var trimEnd: Double = 0
     @Published private(set) var waveform: [Float] = []
-    @Published private(set) var longSilenceSeconds: Double?
-    @Published private(set) var quality: RecordingQuality?
     @Published var playbackRate: Float = 1 {
         didSet {
             if isPlaying, speakerSample == nil, previewEnd == nil, !startingRange { player?.rate = playbackRate }
@@ -82,7 +80,6 @@ final class RecordingLibrary: ObservableObject {
     }
     @Published var skipSilence = false
     private var silence = PlaybackSilence()
-    @Published private(set) var bookmarks: [RecordingBookmark] = []
     @Published private(set) var captures: [MeetingCapture] = []
     @Published private(set) var ranges: [RecordingRange] = []
     @Published private(set) var repeatingRange: RecordingRange?
@@ -216,11 +213,9 @@ final class RecordingLibrary: ObservableObject {
         documentDidChange(in: folder)
     }
 
-    func memoDidChange(in folder: URL) { documentDidChange(in: folder, memoOnly: true) }
-
-    private func documentDidChange(in folder: URL, memoOnly: Bool = false) {
+    private func documentDidChange(in folder: URL) {
         if revisions.count == 64 { revisions.removeFirst() }
-        revisions.append((documentRevision, folder, memoOnly))
+        revisions.append((documentRevision, folder))
         documentRevision = UUID()
     }
 
@@ -249,9 +244,7 @@ final class RecordingLibrary: ObservableObject {
         selectionGeneration = generation
         selected = item
         name = item.title
-        bookmarks = (try? RecordingBookmarks.read(in: item.folder)) ?? []
         captures = (try? MeetingCaptures.read(in: item.folder)) ?? []
-        quality = try? RecordingQuality.read(in: item.folder)
         isLoading = true
         message = nil
         do {
@@ -328,7 +321,6 @@ final class RecordingLibrary: ObservableObject {
             waveformTask = nil
             isLoadingWaveform = false
             waveform = []
-            longSilenceSeconds = nil
             silence = PlaybackSilence()
         } else if waveformRequested {
             requestWaveform()
@@ -350,7 +342,6 @@ final class RecordingLibrary: ObservableObject {
             guard !Task.isCancelled, let self, self.selectionGeneration == generation else { return }
             self.silence = analysis?.silence ?? PlaybackSilence()
             self.waveform = analysis?.peaks ?? []
-            self.longSilenceSeconds = self.waveform.isEmpty ? nil : min(duration, self.silence.longSilenceSeconds)
             self.isLoadingWaveform = false
             self.waveformTask = nil
         }
@@ -362,15 +353,6 @@ final class RecordingLibrary: ObservableObject {
         previewEnd = nil
         if position >= duration - 0.05 { seek(to: 0) }
         player.playImmediately(atRate: playbackRate)
-        isPlaying = true
-    }
-
-    func playDiagnostic(at start: Double) {
-        guard !isBusy, let player, duration > 0 else { return }
-        pause()
-        seekPlayer(to: max(0, start - 2))
-        previewEnd = duration
-        player.playImmediately(atRate: 1)
         isPlaying = true
     }
 
@@ -527,20 +509,6 @@ final class RecordingLibrary: ObservableObject {
             try RecordingFavorite.set(enabled, for: recording)
             items[index].favorite = enabled
             if selected?.folder == recording.folder { selected = items[index] }
-        } catch { message = error.localizedDescription }
-    }
-
-    func saveBookmark(_ mark: RecordingBookmark, removing: Bool = false) {
-        guard let selected, canModify(selected), !isBusy, !isLoading else { return }
-        do {
-            var updated = try RecordingBookmarks.read(in: selected.folder)
-            updated.removeAll { $0.id == mark.id }
-            if !removing {
-                updated.append(mark)
-                updated.sort { $0.time < $1.time }
-            }
-            try RecordingBookmarks.save(updated, in: selected.folder)
-            bookmarks = updated
         } catch { message = error.localizedDescription }
     }
 
@@ -810,10 +778,7 @@ final class RecordingLibrary: ObservableObject {
         waveformTask?.cancel()
         waveformTask = nil
         waveform = []
-        longSilenceSeconds = nil
         silence = PlaybackSilence()
-        quality = nil
-        bookmarks = []
         captures = []
         ranges = []
         isLoadingWaveform = false

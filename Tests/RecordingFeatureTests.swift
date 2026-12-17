@@ -122,44 +122,4 @@ struct RecordingFeatureTests {
         queue.removeAllWaiting()
         #expect(overview.folders.isEmpty)
     }
-
-    @Test func statisticsClipToEditedTimelineUnifyOverlapsAndIgnoreInvalidTimestamps() async throws {
-        let segments: [Transcriber.Segment] = [
-            .init(start: 0, end: 3, speaker: "가", text: ""),
-            .init(start: 2, end: 5, speaker: "가", text: ""),
-            .init(start: 4, end: 7, speaker: "나", text: ""),
-            .init(start: 8, end: 14, speaker: "가", text: ""),
-            .init(start: 20, end: 22, speaker: "다", text: ""),
-            .init(start: .nan, end: 6, speaker: "다", text: ""),
-            .init(start: 7, end: .infinity, speaker: "다", text: ""),
-            .init(start: 8, end: 7, speaker: "다", text: "")
-        ]
-        for items in [segments, Array(segments.reversed())] {
-            let result = try await MeetingStatistics.calculate(segments: items, offset: 2, duration: 10)
-            #expect(result.speech == 9)
-            #expect(result.estimatedSilence == 1)
-            #expect(result.silenceShare == 0.1)
-            #expect(result.speakers.map(\.id) == ["가", "나"])
-            #expect(result.speakers.map(\.seconds) == [7, 3])
-            #expect(result.speakers.map(\.share) == [0.7, 0.3])
-        }
-    }
-
-    @Test func statisticsHandleTenThousandSegmentsAndCancellation() async throws {
-        let segments = (0..<10_000).map { index in
-            Transcriber.Segment(start: Double(index), end: Double(index) + 0.5,
-                                speaker: index.isMultiple(of: 2) ? "가" : "나", text: "")
-        }
-        let result = try await MeetingStatistics.calculate(segments: segments, offset: 0, duration: 10_000)
-        #expect(result.speakers.map(\.seconds) == [2_500, 2_500])
-        #expect(result.estimatedSilence == 5_000)
-        let empty = try await MeetingStatistics.calculate(segments: [], offset: 0, duration: 10)
-        #expect(empty.speakers.isEmpty)
-        #expect(empty.silenceShare == 1)
-        let job = Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            return try await MeetingStatistics.calculate(segments: segments, offset: 0, duration: 10_000)
-        }
-        await #expect(throws: CancellationError.self) { try await job.value }
-    }
 }

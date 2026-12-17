@@ -18,8 +18,7 @@ final class RecordingFloatingPanel {
 
     func show(_ recorder: Recorder) {
         guard panel == nil else { return }
-        let host = HostingView(rootView: RecordingFloatingView(recorder: recorder, capture: recorder.windowCapture,
-                                                               bookmarks: recorder.bookmarks))
+        let host = HostingView(rootView: RecordingFloatingView(recorder: recorder, capture: recorder.windowCapture))
         let size = host.fittingSize
         let panel = Panel(contentRect: NSRect(origin: .zero, size: size),
                           styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
@@ -58,7 +57,6 @@ final class RecordingFloatingPanel {
 struct RecordingFloatingView: View {
     @ObservedObject var recorder: Recorder
     @ObservedObject var capture: MeetingWindowCapture
-    @ObservedObject var bookmarks: RecordingBookmarks
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -88,12 +86,6 @@ struct RecordingFloatingView: View {
                             .disabled(!recorder.recordingMicrophone)
                     }
                 }
-                Divider().frame(height: 20)
-                button("bookmark.fill", "10초 전 위치에 책갈피 추가", tint: .orange) {
-                    capture.clearMessage()
-                    bookmarks.add()
-                }
-                    .disabled(recorder.isPaused)
             }
             HStack(spacing: 6) {
                 Button { capture.capture() } label: {
@@ -109,9 +101,9 @@ struct RecordingFloatingView: View {
                 button("macwindow.badge.plus", "캡처할 창 선택") { capture.chooseWindow() }
             }
             // 안내 문구가 바뀌어도 창 높이가 흔들리지 않게 한 줄로 유지한다.
-            Text(capture.message ?? bookmarks.message ?? capture.target ?? "캡처할 창을 선택하세요.")
+            Text(capture.message ?? capture.target ?? "캡처할 창을 선택하세요.")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                .help(capture.message ?? bookmarks.message ?? capture.target ?? "")
+                .help(capture.message ?? capture.target ?? "")
         }
         .padding(12)
         .frame(width: 252)
