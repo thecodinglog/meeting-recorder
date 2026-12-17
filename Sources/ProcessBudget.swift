@@ -5,6 +5,8 @@ import Darwin
 final class ProcessBudget {
     static let memoryLimit = min(ProcessInfo.processInfo.physicalMemory / 4, 3 * 1_024 * 1_024 * 1_024)
     static let workerThreads = 1
+    /// 강제 종료한 뒤 종료를 확인하는 최대 시간(초).
+    private static let exitLimit: TimeInterval = 3
 
     static func environment(_ base: [String: String]) -> [String: String] {
         var result = base
@@ -51,7 +53,9 @@ final class ProcessBudget {
             if isolated, getpgid(pid) == pid { kill(-pid, SIGKILL) }
             else { kill(pid, SIGKILL) }
         }
-        process.waitUntilExit()
+        // waitUntilExit()는 종료 알림을 놓치면 끝없이 멈출 수 있어, 런루프와 무관한 상태만 제한 시간 동안 확인한다.
+        let deadline = DispatchTime.now() + exitLimit
+        while process.isRunning, DispatchTime.now() < deadline { Thread.sleep(forTimeInterval: 0.01) }
     }
 
     func check(memory: UInt64, cpu: UInt64, now: UInt64) throws {

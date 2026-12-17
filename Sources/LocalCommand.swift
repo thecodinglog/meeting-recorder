@@ -84,9 +84,9 @@ final class LocalCommand: @unchecked Sendable {
             if DispatchTime.now() >= deadline { throw RecordingError.invalid("작업 시간이 초과되었습니다. 다시 시도해 주세요.") }
             try budget.check(child)
             try checkOutput()
-            if exited.wait(timeout: min(deadline, .now() + .milliseconds(250))) == .success { break }
+            _ = exited.wait(timeout: min(deadline, .now() + .milliseconds(250)))
         }
-        child.waitUntilExit()
+        // 반복문이 끝나면 종료 코드가 이미 기록되어 있으므로 waitUntilExit()로 다시 기다리지 않는다.
         lock.lock(); let stopped = cancelled; lock.unlock()
         if stopped { throw CancellationError() }
         try checkOutput()
