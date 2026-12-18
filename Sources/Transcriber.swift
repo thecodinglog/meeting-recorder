@@ -10,6 +10,23 @@ enum Transcriber {
     static let modelsFolder = paths.modelsFolder
     static let modelPath = modelsFolder.appendingPathComponent("ggml-large-v3-turbo.bin").path
     static let vadModelPath = modelsFolder.appendingPathComponent("ggml-silero-v5.1.2.bin").path
+    static let crispasrPath = paths.crispasrPath
+    static let cohereModelPath = modelsFolder.appendingPathComponent("cohere-transcribe-2-q8_0.gguf").path
+
+    /// 인식 엔진마다 꼭 있어야 하는 실행 파일과 모델
+    static func requiredFiles(_ engine: TranscriptionEngine) -> [String] {
+        engine == .cohere ? [crispasrPath, cohereModelPath] : [whisperPath, modelPath]
+    }
+
+    /// 이어하기 기록을 무효로 만드는 파일. Whisper는 결과를 거르는 음성 감지 도구도 포함한다.
+    static func fingerprintFiles(_ engine: TranscriptionEngine) -> [String] {
+        engine == .cohere ? requiredFiles(engine) : requiredFiles(engine) + [vadPath, vadModelPath]
+    }
+
+    static func isAvailable(_ engine: TranscriptionEngine) -> Bool {
+        let files = requiredFiles(engine)
+        return FileManager.default.isExecutableFile(atPath: files[0]) && FileManager.default.fileExists(atPath: files[1])
+    }
 
     // 화자 분리: 앱 전용 가상환경과 로컬 ECAPA 모델을 쓴다.
     static let pythonPath = paths.pythonPath
@@ -42,11 +59,13 @@ enum Transcriber {
     enum Failure: LocalizedError {
         case missing(String)
         case whisper(String)
+        case cohere(String)
 
         var errorDescription: String? {
             switch self {
             case .missing(let path): "필요한 파일이 없습니다: \(path)"
             case .whisper(let detail): "whisper-cli 실행 실패: \(detail)"
+            case .cohere(let detail): "crispasr(Cohere) 실행 실패: \(detail)"
             }
         }
     }
@@ -54,10 +73,8 @@ enum Transcriber {
     /// 파일을 직접 골랐을 때 읽을 수 있는 형식(음성·영상)
     static let fileExtensions = ["m4a", "mp3", "wav", "aac", "aiff", "aif", "caf", "flac", "mp4", "mov", "m4v"]
 
-    static var isAvailable: Bool {
-        FileManager.default.isExecutableFile(atPath: whisperPath)
-            && FileManager.default.fileExists(atPath: modelPath)
-    }
+    /// 설정에서 고른 인식 엔진을 쓸 수 있는지
+    static var isAvailable: Bool { isAvailable(.selected()) }
 
     static var canSplitSpeakers: Bool {
         canUseCommunity || canUseECAPA
@@ -82,17 +99,17 @@ enum Transcriber {
 
     static func transcribe(folder: URL, track: TranscriptionTrack = .full,
                            speakerEngine: SpeakerEngine = .ecapa, maxSpeakers: Int? = nil,
-                           checkpoint: URL? = nil,
+                           checkpoint: URL? = nil, asr: TranscriptionEngine = .selected(),
                            progress: @escaping @Sendable (String) async -> Void = { _ in }) async throws -> URL {
         guard let recording = try? RecordingStore.recording(in: folder) else {
             throw RecordingError.invalid("녹음 파일이 있는 개별 녹음 폴더를 선택하세요.")
         }
         let input = try TranscriptionInput(file: recording.audio, recording: recording, track: track,
-                                           engine: speakerEngine, maxSpeakers: maxSpeakers)
+                                           engine: speakerEngine, maxSpeakers: maxSpeakers, asr: asr)
         return try await recording.withTranscriptionAudio(track) { audio, offset in
             try await transcribe(file: audio, speakerEngine: speakerEngine, maxSpeakers: maxSpeakers,
                                  recording: recording, track: track, offset: offset, input: input,
-                                 checkpoint: checkpoint, progress: progress)
+                                 checkpoint: checkpoint, asr: asr, progress: progress)
         }
     }
 
@@ -100,11 +117,12 @@ enum Transcriber {
     static func transcribe(file: URL, speakerEngine: SpeakerEngine = .ecapa, maxSpeakers: Int? = nil,
                            recording: SavedRecording? = nil, track: TranscriptionTrack = .full, offset: Double = 0,
                            input: TranscriptionInput? = nil, checkpoint: URL? = nil,
+                           asr: TranscriptionEngine = .selected(),
                            progress: @escaping @Sendable (String) async -> Void = { _ in }) async throws -> URL {
         let input = try input ?? TranscriptionInput(file: file, recording: recording, track: track,
-                                                    engine: speakerEngine, maxSpeakers: maxSpeakers)
+                                                    engine: speakerEngine, maxSpeakers: maxSpeakers, asr: asr)
         let output = try await TranscriptionDiagnostics.run(source: recording?.folder ?? file) { diagnostic in
-            for path in [whisperPath, modelPath] where !FileManager.default.fileExists(atPath: path) {
+            for path in requiredFiles(asr) where !FileManager.default.fileExists(atPath: path) {
                 throw Failure.missing(path)
             }
             let work = diagnostic.work
@@ -116,7 +134,8 @@ enum Transcriber {
             try input.validate()
             var segments = try await TranscriptionCheckpoint.recognize(wav: wav, input: input, offset: offset,
                 checkpoint: checkpoint, diagnostic: diagnostic, progress: progress) { audio in
-                try await runWhisper(audio, speaker: "화자", diagnostic: diagnostic)
+                asr == .cohere ? try await runCohere(audio, speaker: "화자", diagnostic: diagnostic)
+                    : try await runWhisper(audio, speaker: "화자", diagnostic: diagnostic)
             }
             try Task.checkCancellation()
             if canUse(speakerEngine), segments.count > 1 {
@@ -131,7 +150,7 @@ enum Transcriber {
             if let recording {
                 let document = TranscriptDocument(title: recording.title, segments: lines, warnings: diagnostic.warnings,
                                                   speakerEngine: canUse(speakerEngine) ? speakerEngine.title : "화자 구분 없음",
-                                                  track: track)
+                                                  track: track, transcriptionModel: asr.title)
                 diagnostic.stage = "전사 저장"
                 return try MeetingDocuments.saveTranscript(document, in: recording.folder, offset: offset)
             }
@@ -231,6 +250,126 @@ enum Transcriber {
                 start: Double(item.offsets.from) / 1000, end: Double(item.offsets.to) / 1000,
                 speaker: speaker, text: text)
         }
+    }
+
+    // MARK: - Cohere Transcribe 2 (CrispASR)
+
+    private static func runCohere(_ wav: URL, speaker: String, diagnostic: TranscriptionDiagnostics) async throws -> [Segment] {
+        let work = diagnostic.work
+        let base = work.appendingPathComponent(speaker)
+        let logURL = work.appendingPathComponent("\(speaker).log")
+        let json = base.appendingPathExtension("json")
+        if FileManager.default.fileExists(atPath: json.path) { try FileManager.default.removeItem(at: json) }
+        diagnostic.stage = "음성 인식 실행 (\(speaker), Cohere)"
+
+        // 모델 안내대로 앞에 음성 감지를 두지 않는다(오류율이 오르고 느려짐). 무음 조각은 CrispASR가 건너뛴다.
+        // -ojf: Cohere는 최대 35초를 한 조각으로 돌려주므로, 단어별 시각을 받아 문장 단위로 다시 나눈다.
+        let arguments = [
+            "-m", cohereModelPath, "-f", wav.path, "-l", "ko",
+            "-ojf", "-of", base.path, "-np",
+            "-t", String(whisperThreads),
+        ]
+        try JSONEncoder().encode([crispasrPath] + arguments)
+            .write(to: work.appendingPathComponent("\(speaker).command.json"))
+
+        let result = try await LocalCommand.run(executable: URL(fileURLWithPath: crispasrPath),
+            arguments: arguments, environment: ProcessInfo.processInfo.environment, timeout: 6 * 3600, errorLog: logURL)
+        guard result.status == 0 else {
+            throw Failure.cohere(String(decoding: result.stderr.suffix(600), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        diagnostic.stage = "음성 인식 결과 읽기 (\(speaker).json)"
+        guard FileManager.default.fileExists(atPath: json.path) else { return [] }
+        guard (try json.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 16 * 1_024 * 1_024 else {
+            throw RecordingError.invalid("전사 결과가 너무 큽니다. 녹음을 나누어 전사하세요.")
+        }
+        let data = try Data(contentsOf: json)
+        let segments = try decodeCohere(data, speaker: speaker)
+        if String(data: data, encoding: .utf8) == nil {
+            try diagnostic.retainWarning("음성 인식 결과의 잘못된 문자를 �로 표시했습니다. 해당 구간은 원음을 확인해 주세요.")
+        }
+        return segments
+    }
+
+    /// CrispASR JSON을 읽는다. 단어 시각이 있으면 문장 끝, 0.8초 이상 쉰 곳, 15초마다 나눈다.
+    static func decodeCohere(_ data: Data, speaker: String) throws -> [Segment] {
+        struct Offsets: Decodable { let from: Int; let to: Int }
+        struct Word: Decodable { let text: String; let offsets: Offsets }
+        struct Item: Decodable { let offsets: Offsets; let text: String; let words: [Word]? }
+        struct Output: Decodable { let transcription: [Item] }
+
+        let readable = String(data: data, encoding: .utf8) == nil ? Data(String(decoding: data, as: UTF8.self).utf8) : data
+        var segments: [Segment] = []
+        for item in try JSONDecoder().decode(Output.self, from: readable).transcription {
+            let words = (item.words ?? []).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard !words.isEmpty else {
+                let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    segments.append(Segment(start: Double(item.offsets.from) / 1000,
+                                            end: Double(max(item.offsets.from, item.offsets.to)) / 1000,
+                                            speaker: speaker, text: text))
+                }
+                continue
+            }
+            // 단어 목록은 띄어 쓴 두 말을 한 단어로 합치기도 한다("IT 단" → "IT단"). 공백을 빼고 원문과 맞춰 보며
+            // 단어 위치를 찾아 원문의 띄어쓰기를 그대로 쓴다. 어긋난 단어는 조금 앞까지 찾아보고, 못 찾으면 그 단어만 건너뛴다.
+            let source = item.text
+            func skipSpaces(_ index: inout String.Index) {
+                while index < source.endIndex, source[index].isWhitespace { index = source.index(after: index) }
+            }
+            func match(_ letters: [Character], at start: String.Index) -> String.Index? {
+                var index = start
+                for character in letters {
+                    skipSpaces(&index)
+                    guard index < source.endIndex, source[index] == character else { return nil }
+                    index = source.index(after: index)
+                }
+                return index
+            }
+            var cursor = source.startIndex
+            var located: [Range<String.Index>?] = []
+            for word in words {
+                let letters = word.text.filter { !$0.isWhitespace }.map { $0 }
+                var probe = cursor
+                var found: Range<String.Index>?
+                for _ in 0..<40 {
+                    skipSpaces(&probe)
+                    guard probe < source.endIndex else { break }
+                    if let end = match(letters, at: probe) { found = probe..<end; break }
+                    probe = source.index(after: probe)
+                }
+                if let found { cursor = found.upperBound }
+                located.append(found)
+            }
+            var current: [Word] = []
+            var currentStart = 0
+            func flush() {
+                guard let first = current.first, let last = current.last else { return }
+                let text: String
+                if let head = located[currentStart], let tail = located[currentStart + current.count - 1] {
+                    text = String(source[head.lowerBound..<tail.upperBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    text = current.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " ")
+                }
+                currentStart += current.count
+                segments.append(Segment(start: Double(first.offsets.from) / 1000,
+                                        end: Double(max(first.offsets.from, last.offsets.to)) / 1000,
+                                        speaker: speaker, text: text))
+                current = []
+            }
+            for word in words {
+                if let previous = current.last, let first = current.first,
+                   word.offsets.from - previous.offsets.to >= 800 || word.offsets.from - first.offsets.from >= 15_000 {
+                    flush()
+                }
+                current.append(word)
+                let token = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let end = token.last, ".?!。？！".contains(end) { flush() }
+            }
+            flush()
+        }
+        return segments
     }
 
     // MARK: - 화자 분리

@@ -29,6 +29,47 @@ struct MeetingNotesTests {
         #expect(throws: (any Error).self) { try Transcriber.decodeWhisper(Data([0x7b, 0xff, 0x7d]), speaker: "화자") }
     }
 
+    @Test func cohereWordsAreSplitIntoSentencesPausesAndLongRuns() throws {
+        func word(_ text: String, _ from: Int, _ to: Int) -> String {
+            #"{"text":"\#(text)","t0":\#(from / 10),"t1":\#(to / 10),"offsets":{"from":\#(from),"to":\#(to)}}"#
+        }
+        let words = [word("IT", 0, 300), word("단하고", 300, 800), word("OT", 800, 1000), word("단입니다.", 1000, 1500),
+                     word("다음은", 1600, 2000), word("클라우드", 2000, 2500),
+                     word("플랫폼", 3500, 4000)]
+        let long = (0..<20).map { word("말", $0 * 1000 + 10_000, $0 * 1000 + 10_500) }
+        let json = #"{"transcription":["# +
+            #"{"offsets":{"from":0,"to":4000},"text":"원문","words":["# + words.joined(separator: ",") + "]}," +
+            #"{"offsets":{"from":10000,"to":30000},"text":"긴 조각","words":["# + long.joined(separator: ",") + "]}," +
+            #"{"offsets":{"from":40000,"to":42000},"text":" 단어 시각 없음 "},"# +
+            #"{"offsets":{"from":43000,"to":44000},"text":"  "}]}"#
+        let segments = try Transcriber.decodeCohere(Data(json.utf8), speaker: "화자")
+        #expect(segments.map(\.text).prefix(3) == ["IT 단하고 OT 단입니다.", "다음은 클라우드", "플랫폼"])
+        #expect(segments[0].start == 0 && segments[0].end == 1.5)
+        #expect(segments[1].start == 1.6 && segments[1].end == 2.5)
+        // 쉬지 않고 이어진 20초는 15초에서 한 번 나눈다.
+        #expect(segments[3].start == 10 && segments[4].start == 25)
+        #expect(segments[3].text.split(separator: " ").count == 15)
+        #expect(segments[5] == Transcriber.Segment(start: 40, end: 42, speaker: "화자", text: "단어 시각 없음"))
+        #expect(segments.count == 6)
+    }
+
+    @Test func cohereSentencesKeepTheOriginalSpacing() throws {
+        let json = #"{"transcription":[{"offsets":{"from":0,"to":2000},"text":" 라인 단에서 IT 단하고 통합. 다음","words":["# +
+            #"{"text":"라인","offsets":{"from":0,"to":300}},{"text":"단에서","offsets":{"from":300,"to":600}},"# +
+            #"{"text":" IT단하고","offsets":{"from":600,"to":1000}},"# +
+            #"{"text":"통합.","offsets":{"from":1000,"to":1500}},{"text":" 다음","offsets":{"from":1600,"to":2000}}]},"# +
+            #"{"offsets":{"from":3000,"to":4000},"text":"원문과 다름","words":["# +
+            #"{"text":"안녕","offsets":{"from":3000,"to":3300}},{"text":"하세요","offsets":{"from":3300,"to":4000}}]}]}"#
+        let segments = try Transcriber.decodeCohere(Data(json.utf8), speaker: "나")
+        #expect(segments.map(\.text) == ["라인 단에서 IT 단하고 통합.", "다음", "안녕 하세요"])
+
+        // 원문과 다른 단어가 하나 끼어 있어도 나머지 단어로 원문 띄어쓰기를 살린다.
+        let odd = #"{"transcription":[{"offsets":{"from":0,"to":900},"text":"가 나 다 라","words":["# +
+            #"{"text":"가","offsets":{"from":0,"to":300}},{"text":"X","offsets":{"from":300,"to":600}},"# +
+            #"{"text":"다라","offsets":{"from":600,"to":900}}]}]}"#
+        #expect(try Transcriber.decodeCohere(Data(odd.utf8), speaker: "나").map(\.text) == ["가 나 다 라"])
+    }
+
     @Test func legacyTranscriptNamesRolesAndStaleness() throws {
         let root = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }

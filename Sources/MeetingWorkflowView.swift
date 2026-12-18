@@ -34,6 +34,7 @@ struct MeetingWorkflowView: View {
     @State private var showSpeakers = false
     @State private var showMinutes = false
     @AppStorage("transcription.speakerEngine") private var speakerEngine = SpeakerEngine.ecapa.rawValue
+    @AppStorage(TranscriptionEngine.key) private var asrEngine = TranscriptionEngine.whisper.rawValue
     private var busy: Bool { !recorder.canAddTranscriptions || library.isBusy }
     private var pending: Bool { recorder.hasPendingWork(in: recording.folder) }
     private func isQueued(_ kind: TranscriptionQueue.Kind) -> Bool {
@@ -53,7 +54,7 @@ struct MeetingWorkflowView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             CollapsibleSection("음성 전사", systemImage: "text.alignleft",
-                               summary: transcriptionSummary(track: track, maxSpeakers: maxSpeakers, engine: speakerEngine),
+                               summary: transcriptionSummary(track: track, maxSpeakers: maxSpeakers, engine: speakerEngine, asr: asrEngine),
                                expanded: $showTranscription) {
                 if let transcript = library.transcriptByFolder[recording.folder] {
                     Button("전사 열기") { NSWorkspace.shared.open(transcript) }
@@ -66,6 +67,7 @@ struct MeetingWorkflowView: View {
                 TranscriptionNotices()
             } detail: {
                 TranscriptionTrackPicker(selection: $track, folders: [recording.folder])
+                TranscriptionModelPicker()
                 SpeakerOptions(maxSpeakers: $maxSpeakers)
             }
             if let document = notes.document {
@@ -81,7 +83,7 @@ struct MeetingWorkflowView: View {
                         Text(document.warnings.joined(separator: "\n")).font(.caption).foregroundStyle(.orange)
                     }
                 } detail: {
-                    Text("현재 결과 · \(document.track.map { $0.rawValue + " · " } ?? "")\(document.speakerEngine ?? "이전 전사 · 사용 모델 미기록")")
+                    Text("현재 결과 · \(document.track.map { $0.rawValue + " · " } ?? "")\(document.transcriptionModel.map { $0 + " · " } ?? "")\(document.speakerEngine ?? "이전 전사 · 사용 모델 미기록")")
                         .font(.caption).foregroundStyle(.secondary)
                     speakerEditor
                     Button("화자 정보 저장") { notes.saveProfiles() }.disabled(busy || pending)
@@ -250,9 +252,9 @@ struct CollapsibleSection<Actions: View, Status: View, Detail: View>: View {
     }
 }
 
-/// 전사 설정 요약 · 예: 전체 트랙 · 기존 ECAPA · 화자 수 자동
-private func transcriptionSummary(track: TranscriptionTrack, maxSpeakers: Int, engine: String) -> String {
-    var parts = ["\(track.rawValue) 트랙"]
+/// 전사 설정 요약 · 예: 전체 트랙 · Cohere Transcribe 2 · 기존 ECAPA · 화자 수 자동
+private func transcriptionSummary(track: TranscriptionTrack, maxSpeakers: Int, engine: String, asr: String) -> String {
+    var parts = ["\(track.rawValue) 트랙", (TranscriptionEngine(rawValue: asr) ?? .whisper).title]
     if Transcriber.canSplitSpeakers {
         parts.append((SpeakerEngine(rawValue: engine) ?? .ecapa).title)
         parts.append(maxSpeakers == 0 ? "화자 수 자동" : "화자 최대 \(maxSpeakers)명")
@@ -272,9 +274,16 @@ private func transcriptionSummary(track: TranscriptionTrack, maxSpeakers: Int, e
 private struct TranscriptionNotices: View {
     @AppStorage("transcription.speakerEngine") private var speakerEngine = SpeakerEngine.ecapa.rawValue
 
+    @AppStorage(TranscriptionEngine.key) private var asrEngine = TranscriptionEngine.whisper.rawValue
+
     var body: some View {
         if !Transcriber.isAvailable {
-            Text("전사 도구 설치가 필요합니다.").font(.caption).foregroundStyle(.secondary)
+            if TranscriptionEngine.allCases.contains(where: Transcriber.isAvailable) {
+                Text("선택한 전사 모델이 설치되어 있지 않습니다. 설치된 모델을 선택하세요.")
+                    .font(.caption).foregroundStyle(.orange)
+            } else {
+                Text("전사 도구 설치가 필요합니다.").font(.caption).foregroundStyle(.secondary)
+            }
         } else if Transcriber.canSplitSpeakers, !Transcriber.canUse(SpeakerEngine(rawValue: speakerEngine) ?? .ecapa) {
             Text("선택한 화자 구분 도구가 설치되어 있지 않습니다. 설치된 방식을 선택하세요.")
                 .font(.caption).foregroundStyle(.orange)
@@ -296,6 +305,19 @@ private struct TranscriptionTrackPicker: View {
         .onChange(of: choices, initial: true) { _, available in
             if !available.contains(selection) { selection = .full }
         }
+    }
+}
+
+/// 앱 전체에 적용되는 음성 인식 모델 선택. 설치되지 않은 모델은 고를 수 없다.
+struct TranscriptionModelPicker: View {
+    @AppStorage(TranscriptionEngine.key) private var asrEngine = TranscriptionEngine.whisper.rawValue
+
+    var body: some View {
+        Picker("전사 모델", selection: $asrEngine) {
+            ForEach(TranscriptionEngine.allCases) { engine in
+                Text(engine.title).tag(engine.rawValue).disabled(!Transcriber.isAvailable(engine))
+            }
+        }.pickerStyle(.menu)
     }
 }
 
@@ -383,12 +405,13 @@ struct BatchRecordingWorkflow: View {
     @State private var showTranscription = false
     @State private var showMinutes = false
     @AppStorage("transcription.speakerEngine") private var speakerEngine = SpeakerEngine.ecapa.rawValue
+    @AppStorage(TranscriptionEngine.key) private var asrEngine = TranscriptionEngine.whisper.rawValue
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("녹음 \(recordings.count)개 선택").font(.title2.bold())
             CollapsibleSection("음성 전사", systemImage: "text.alignleft",
-                               summary: transcriptionSummary(track: track, maxSpeakers: maxSpeakers, engine: speakerEngine),
+                               summary: transcriptionSummary(track: track, maxSpeakers: maxSpeakers, engine: speakerEngine, asr: asrEngine),
                                expanded: $showTranscription) {
                 Button("선택한 녹음 전사 시작") {
                     recorder.transcribe(recordings.map(\.folder), track: track, maxSpeakers: maxSpeakers == 0 ? nil : maxSpeakers)
@@ -398,6 +421,7 @@ struct BatchRecordingWorkflow: View {
                 TranscriptionNotices()
             } detail: {
                 TranscriptionTrackPicker(selection: $track, folders: recordings.map(\.folder))
+                TranscriptionModelPicker()
                 SpeakerOptions(maxSpeakers: $maxSpeakers)
             }
             Divider()

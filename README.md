@@ -10,7 +10,7 @@ macOS 메뉴바에서 회의를 녹음하고, 이 Mac 안에서 한국어로 전
 
 - **녹음**: 시스템 오디오와 마이크를 따로 저장하고 하나의 M4A로 합칩니다. Teams·Zoom·NAVER WORKS 회의나 전화 통화를 감지하면 녹음을 시작합니다.
 - **화면 캡처**: ⌃⌥⌘C로 회의 창을 캡처합니다. 슬라이드가 바뀔 때마다 자동으로 캡처할 수도 있습니다.
-- **전사**: whisper.cpp로 한국어를 전사하고, 원하면 화자를 구분합니다. 전사문은 직접 고치거나 교정 사전으로 한꺼번에 바꿀 수 있습니다.
+- **전사**: Whisper(whisper.cpp)나 Cohere Transcribe 2(CrispASR) 중 고른 모델로 한국어를 전사하고, 원하면 화자를 구분합니다. 전사문은 직접 고치거나 교정 사전으로 한꺼번에 바꿀 수 있습니다.
 - **회의록**: 이미 쓰고 있는 ChatGPT·Claude 구독으로 회의록을 작성합니다. 보내기 전에 개인정보를 가리고, 이전 버전과 비교할 수 있으며, PDF·Word·Markdown으로 내보냅니다.
 - **재생·편집**: 문장을 누르면 그 시점부터 들을 수 있습니다. 배속 재생과 파형 편집을 지원하고, 편집 전 원본은 ZIP으로 백업합니다.
 - **일괄 처리**: 여러 녹음이나 외부 음성·영상 파일을 큐에 넣어 차례로 처리합니다. 앱을 다시 열면 남은 작업을 이어서 합니다.
@@ -24,7 +24,7 @@ macOS 메뉴바에서 회의를 녹음하고, 이 Mac 안에서 한국어로 전
 | 용도 | 필요한 것 |
 | --- | --- |
 | 빌드·녹음 | macOS 15 이상, Xcode 16 이상 |
-| 전사 (선택) | `whisper-cli`, Whisper 모델 |
+| 전사 (선택) | `whisper-cli`와 Whisper 모델, 또는 `crispasr`와 Cohere 모델 |
 | 화자 구분 (선택) | Python 3.12, ECAPA 모델 |
 | 회의록 (선택) | `codex` 또는 `claude` CLI 로그인 |
 
@@ -56,6 +56,22 @@ curl -fL -o ~/models/ggml-silero-v5.1.2.bin \
 
 Whisper 모델은 약 1.6GB이고, 두 번째 VAD 모델은 무음 구간을 건너뛰는 데 씁니다. 설치한 뒤 앱의 **도움말 → 구성 요소 상태**에서 확인하세요.
 
+#### Cohere Transcribe 2 (선택)
+
+Whisper 대신 고를 수 있는 전사 모델입니다. 영어 용어와 고유명사를 더 잘 알아듣고 더 빠릅니다. 실행 도구는 [CrispASR](https://github.com/CrispStrobe/CrispASR) 릴리스를 씁니다.
+
+```sh
+MR_ASR="$HOME/Library/Application Support/MeetingRecorder"
+mkdir -p "$MR_ASR"
+curl -fL -o /tmp/crispasr.tar.gz \
+  https://github.com/CrispStrobe/CrispASR/releases/latest/download/crispasr-macos-arm64.tar.gz
+tar -xzf /tmp/crispasr.tar.gz -C "$MR_ASR" && mv "$MR_ASR/crispasr-macos-arm64" "$MR_ASR/crispasr"
+curl -fL -o ~/models/cohere-transcribe-2-q8_0.gguf \
+  https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf
+```
+
+모델은 약 2.3GB입니다. 설치한 뒤 녹음의 **음성 전사** 설정이나 앱 설정의 **전사 모델**에서 고릅니다. 고른 모델은 앱 전체에 적용됩니다.
+
 ### 화자 구분 (선택)
 
 저장소 루트에서 실행합니다.
@@ -76,6 +92,7 @@ pyannote Community-1 모델도 쓸 수 있습니다. Python 환경은 `~/Library
 
 ```sh
 defaults write local.cothe.MeetingRecorder transcription.whisperPath -string "/절대/경로/whisper-cli"
+defaults write local.cothe.MeetingRecorder transcription.crispasrPath -string "/절대/경로/crispasr"
 defaults write local.cothe.MeetingRecorder transcription.modelsFolder -string "/절대/경로/models"
 defaults write local.cothe.MeetingRecorder transcription.pythonPath -string "/절대/경로/venv/bin/python"
 ```

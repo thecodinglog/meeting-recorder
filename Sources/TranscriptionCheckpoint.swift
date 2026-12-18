@@ -9,7 +9,8 @@ struct TranscriptionInput {
     private let options: [String]
 
     init(file: URL, recording: SavedRecording?, track: TranscriptionTrack, engine: SpeakerEngine, maxSpeakers: Int?,
-         tools: [String] = [Transcriber.whisperPath, Transcriber.modelPath, Transcriber.vadPath, Transcriber.vadModelPath]) throws {
+         asr: TranscriptionEngine = .whisper, tools: [String]? = nil) throws {
+        let tools = tools ?? Transcriber.fingerprintFiles(asr)
         var inputs = [file]
         if let recording {
             var names = [RecordingInfo.fileName, ".tracks.json"]
@@ -24,7 +25,8 @@ struct TranscriptionInput {
         }
         files = inputs + tools.map { URL(fileURLWithPath: $0) }
         stamps = try files.map(Self.stamp)
-        options = ["ko-mc0-v2", track.rawValue, engine.rawValue, maxSpeakers.map(String.init) ?? "auto",
+        // Whisper의 기존 이어하기 기록이 그대로 쓰이도록 Whisper 값은 바꾸지 않는다.
+        options = [asr == .whisper ? "ko-mc0-v2" : "ko-cohere2-v1", track.rawValue, engine.rawValue, maxSpeakers.map(String.init) ?? "auto",
                    recording?.editID?.uuidString ?? "", String(recording?.mainOffset ?? 0)]
     }
 

@@ -242,6 +242,8 @@ private struct StatusView: View {
         Item(name: "전사 모델", path: Transcriber.modelPath, role: "음성 전사"),
         Item(name: "음성 감지 도구", path: Transcriber.vadPath, role: "음성 구간 확인"),
         Item(name: "음성 감지 모델(VAD)", path: Transcriber.vadModelPath, role: "무음 구간의 잘못된 전사 줄이기"),
+        Item(name: "crispasr", path: Transcriber.crispasrPath, role: "Cohere Transcribe 2 전사 실행(선택)"),
+        Item(name: "Cohere 전사 모델", path: Transcriber.cohereModelPath, role: "Cohere Transcribe 2 전사(선택)"),
         Item(name: "가상환경 Python", path: Transcriber.pythonPath, role: "상대방 화자 구분"),
         Item(name: "화자 모델(ECAPA)", path: Transcriber.speakerModelPath, role: "상대방 화자 구분"),
         Item(name: "화자 구분 스크립트", path: Transcriber.diarizeScript, role: "상대방 화자 구분(앱 안에 포함)"),
@@ -271,7 +273,7 @@ private struct StatusView: View {
         .padding(.top, 4)
         Divider().padding(.vertical, 4)
         BlockView(block: .bullets([
-            "**전사 자동 작성:** \(Transcriber.isAvailable ? "사용 가능" : "사용 불가 — whisper-cli 또는 전사 모델이 없습니다")",
+            "**전사 자동 작성:** \(Transcriber.isAvailable ? "사용 가능" : "사용 불가 — 선택한 전사 모델(\(TranscriptionEngine.selected().title))의 실행 도구나 모델 파일이 없습니다")",
             "**상대방 화자 구분:** \(Transcriber.canSplitSpeakers ? "사용 가능" : "사용 불가 — 상대방은 번호 없이 '상대방'으로 적힙니다")",
             "**회의 감지:** \(UserDefaults.standard.bool(forKey: MeetingWatcher.enabledKey) ? "켜짐 — \(MeetingWatcher.enabledAppNames.joined(separator: ", "))" : "꺼짐")",
             "**로그인할 때 자동 실행:** \(LoginItem.isOn ? "켜짐" : "꺼짐")",
@@ -435,9 +437,10 @@ enum HelpContent {
             ]),
             .heading("사용하는 것"),
             .bullets([
-                "whisper-cli(whisper.cpp, Homebrew로 설치됨)",
-                "전사 모델: `~/models/ggml-large-v3-turbo.bin`",
-                "음성 감지 도구와 모델(`~/models/ggml-silero-v5.1.2.bin`)이 있으면 무음으로만 된 구간은 건너뛰고 말소리와 겹친 발화만 남깁니다.",
+                "전사 모델은 **음성 전사** 설정의 **전사 모델**에서 고릅니다. 앱 전체에 적용됩니다.",
+                "**Whisper large-v3-turbo**: whisper-cli(whisper.cpp, Homebrew로 설치됨)와 `~/models/ggml-large-v3-turbo.bin`",
+                "**Cohere Transcribe 2**: crispasr(CrispASR)와 `~/models/cohere-transcribe-2-q8_0.gguf`. 영어 용어와 고유명사를 더 잘 알아듣고 더 빠릅니다.",
+                "Whisper는 음성 감지 도구와 모델(`~/models/ggml-silero-v5.1.2.bin`)이 있으면 무음으로만 된 구간은 건너뛰고 말소리와 겹친 발화만 남깁니다. Cohere는 무음 구간을 스스로 건너뜁니다.",
             ]),
             .heading("만드는 방식"),
             .bullets([

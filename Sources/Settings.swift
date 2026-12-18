@@ -34,6 +34,7 @@ enum LoginItem {
 struct SettingsView: View {
     @ObservedObject var recorder: Recorder
     @AppStorage(MeetingWatcher.enabledKey) private var detect = true
+    @AppStorage(TranscriptionEngine.key) private var asrEngine = TranscriptionEngine.whisper.rawValue
     @AppStorage(MeetingWatcher.autoStopKey) private var autoStop = true
     @AppStorage(MeetingWatcher.phoneAutoRecordKey) private var phoneAutoRecord = true
     @AppStorage(MeetingWindowCapture.autoDetectKey) private var autoDetectWindow = false
@@ -61,9 +62,10 @@ struct SettingsView: View {
                                isOn: $recorder.includeMicrophone)
                     .disabled(recorder.isRecording || recorder.isSaving || recorder.isStarting)
                 SettingsToggle("녹음 후 자동 전사", systemImage: "text.badge.checkmark",
-                               detail: Transcriber.isAvailable ? nil : "whisper-cli와 전사 모델 설치가 필요합니다.",
+                               detail: Transcriber.isAvailable ? nil : "선택한 전사 모델의 실행 도구와 모델 파일 설치가 필요합니다.",
                                isOn: $recorder.autoTranscribe)
                     .disabled(!Transcriber.isAvailable)
+                TranscriptionModelPicker()
                 if recorder.autoTranscribe {
                     Picker("자동 전사 트랙", selection: $recorder.autoTranscriptionTrack) {
                         ForEach(TranscriptionTrack.allCases, id: \.self) { Text($0.rawValue).tag($0) }

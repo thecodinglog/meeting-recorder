@@ -19,6 +19,7 @@ struct TranscriptDocument: Codable {
     var speakerEngine: String? = nil
     var microphoneSeparation: Bool? = nil
     var track: TranscriptionTrack? = nil
+    var transcriptionModel: String? = nil
     // 외부에서 전사.txt만 수정한 경우 기존 화자 정보를 한 번 연결한다.
     var priorSpeakerFingerprint: String? = nil
 

@@ -52,7 +52,7 @@ struct TranscriptionQueueView: View {
                     }
                 }
             } else if !Transcriber.isAvailable {
-                Text("파일을 추가하려면 whisper-cli와 전사 모델을 설치하세요. 도움말에서 구성 요소 상태를 확인할 수 있습니다.")
+                Text("파일을 추가하려면 선택한 전사 모델의 실행 도구와 모델 파일을 설치하세요. 도움말에서 구성 요소 상태를 확인할 수 있습니다.")
                     .font(.callout).foregroundStyle(.secondary)
             } else if !recorder.canAddTranscriptions {
                 Text("현재 새 작업을 추가할 수 없습니다.")

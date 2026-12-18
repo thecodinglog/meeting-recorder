@@ -36,6 +36,26 @@ struct TranscriptionPathsTests {
         #expect(paths.communityModelFolder.path == "/example/home/custom models/community-1")
     }
 
+    @Test func crispasrIsFoundInAppSupportOrHomebrew() {
+        let home = URL(fileURLWithPath: "/example/home")
+        let fresh = TranscriptionPaths(setting: { _ in nil }, home: home, isExecutable: { _ in false })
+        #expect(fresh.crispasrPath == "/example/home/Library/Application Support/MeetingRecorder/crispasr/crispasr")
+        let brew = TranscriptionPaths(setting: { _ in nil }, home: home, isExecutable: { $0 == "/opt/homebrew/bin/crispasr" })
+        #expect(brew.crispasrPath == "/opt/homebrew/bin/crispasr")
+        let custom = TranscriptionPaths(setting: { $0 == "transcription.crispasrPath" ? "~/tools/crispasr" : nil },
+                                        home: home, isExecutable: { _ in true })
+        #expect(custom.crispasrPath == "/example/home/tools/crispasr")
+    }
+
+    @Test func whisperStaysDefaultUntilAnotherEngineIsChosen() throws {
+        let defaults = try #require(UserDefaults(suiteName: "TranscriptionPathsTests-\(UUID().uuidString)"))
+        #expect(TranscriptionEngine.selected(in: defaults) == .whisper)
+        defaults.set("cohere", forKey: TranscriptionEngine.key)
+        #expect(TranscriptionEngine.selected(in: defaults) == .cohere)
+        defaults.set("unknown", forKey: TranscriptionEngine.key)
+        #expect(TranscriptionEngine.selected(in: defaults) == .whisper)
+    }
+
     @Test func preferredInstallationWinsWhenBothExist() {
         let paths = TranscriptionPaths(setting: { _ in nil }, home: URL(fileURLWithPath: "/example/home"),
                                        isExecutable: { _ in true })
