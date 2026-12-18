@@ -55,6 +55,16 @@ struct RecordingSidebar: View {
         confirmRemoval = true
     }
 
+    /// 하나면 녹음 폴더 안을 열고, 여러 개면 상위 폴더에서 고른 폴더들을 선택한 채 보여 준다.
+    private func openFolders(_ ids: Set<URL>) {
+        let folders = library.items.filter { ids.contains($0.id) }.map(\.folder)
+        if folders.count == 1, let folder = folders.first {
+            NSWorkspace.shared.open(folder)
+        } else if !folders.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(folders)
+        }
+    }
+
     private func moveToTrash() {
         let targets = removal
         Task {
@@ -116,6 +126,9 @@ struct RecordingSidebar: View {
                 .help("선택한 녹음 폴더를 휴지통으로 이동합니다.")
                 .disabled(selection.isEmpty || library.isBusy || searching)
                 Spacer()
+                Button("폴더 열기") { openFolders(selection) }
+                    .help("녹음 하나를 고르면 그 폴더를, 여러 개를 고르면 상위 폴더에서 선택해 보여 줍니다.")
+                    .disabled(selection.isEmpty)
                 Button("백업 폴더") { library.openBackups() }
             }.padding(12)
         }
@@ -199,7 +212,7 @@ struct RecordingSidebar: View {
     }
 }
 
-/// 목록 한 줄. 자주 보는 정보만 남기고 폴더·고정 버튼은 마우스를 올렸을 때 보인다.
+/// 목록 한 줄. 자주 보는 정보만 남기고 고정 버튼은 마우스를 올렸을 때 보인다.
 private struct RecordingRow<Pin: View>: View {
     let item: SavedRecording
     let source: String
@@ -223,7 +236,7 @@ private struct RecordingRow<Pin: View>: View {
                     .font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
                 // 호버 여부와 상관없이 자리를 잡아 두고 보이기만 바꾼다. 조건부로 넣으면 행 크기가 바뀌어 목록이 흔들린다.
-                // 폴더 버튼과 같은 스타일·크기라 맨 오른쪽 열에 맞고, 마우스를 올리면 버튼 배경이 깔린다.
+                // 회의록 버튼과 같은 스타일·크기라 맨 오른쪽 열에 맞고, 마우스를 올리면 버튼 배경이 깔린다.
                 pin()
                     .labelStyle(.iconOnly)
                     .buttonStyle(RowIconButtonStyle(tint: item.favorite ? .orange : nil))
@@ -234,7 +247,7 @@ private struct RecordingRow<Pin: View>: View {
                 Text(Self.date(item.createdAt))
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 4)
-                // 전사·회의록·폴더 순서의 고정 열. 없는 항목도 빈 칸으로 남겨 아이콘이 줄마다 같은 위치에 선다.
+                // 전사·회의록 순서의 고정 열. 없는 항목도 빈 칸으로 남겨 아이콘이 줄마다 같은 위치에 선다.
                 if let transcript {
                     icon("text.alignleft", title: "전사 열기") { NSWorkspace.shared.open(transcript) }
                 } else {
@@ -247,9 +260,6 @@ private struct RecordingRow<Pin: View>: View {
                 } else {
                     emptySlot
                 }
-                icon("folder", title: "녹음 폴더 열기") { NSWorkspace.shared.open(item.folder) }
-                    .opacity(hovered ? 1 : 0)
-                    .allowsHitTesting(hovered)
             }
             if !source.isEmpty {
                 Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(2)
