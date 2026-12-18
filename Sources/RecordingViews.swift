@@ -147,6 +147,7 @@ struct RecordingsView: View {
                 .padding(24)
                 .frame(maxWidth: 760, alignment: .leading)
                 .frame(maxWidth: .infinity)
+                .background(OverlayScroller())
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -228,8 +229,7 @@ struct TranscriptionProgressView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("\(operation) 중…", systemImage: "text.badge.plus")
-                .font(.headline).foregroundStyle(Theme.blue)
+            SectionTitle("\(operation) 중…", systemImage: "text.badge.plus")
             if let source { Text(source).font(.callout).lineLimit(2) }
             ProgressView().progressViewStyle(.linear).tint(Theme.blue)
                 .accessibilityLabel("\(operation) 중")
@@ -237,6 +237,43 @@ struct TranscriptionProgressView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Button("작업 큐 보기") { openWindow(id: "transcriptions") }
         }
-        .padding(16).card()
+        .padding(20).card()
+    }
+}
+
+/// 스크롤바가 생기고 사라질 때 내용 폭이 바뀌어 화면 전체가 흔들리지 않도록,
+/// 감싼 스크롤 뷰의 스크롤바를 마우스 연결 여부나 시스템 설정과 상관없이 내용 위에 겹쳐 그린다.
+private struct OverlayScroller: NSViewRepresentable {
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.apply() }
+
+    final class Probe: NSView {
+        private var observer: NSObjectProtocol?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+            guard observer == nil else { return }
+            // 시스템이 스크롤바 방식을 바꾸면 스크롤 뷰가 먼저 따라간 뒤 다시 겹침 방식으로 돌린다.
+            observer = NotificationCenter.default.addObserver(
+                forName: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in DispatchQueue.main.async { self?.apply() } }
+        }
+
+        override func layout() {
+            super.layout()
+            apply()
+        }
+
+        func apply() {
+            guard let scrollView = enclosingScrollView, scrollView.scrollerStyle != .overlay else { return }
+            scrollView.scrollerStyle = .overlay
+        }
+
+        deinit {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
     }
 }

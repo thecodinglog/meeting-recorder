@@ -11,8 +11,7 @@ struct RecordingEditor: View {
     var body: some View {
         VStack(spacing: 14) {
             HStack {
-                Label(editing ? "편집 모드" : "재생 모드", systemImage: editing ? "scissors" : "waveform")
-                    .font(.headline).foregroundStyle(editing ? Color.orange : Theme.blue)
+                SectionTitle(editing ? "편집 모드" : "재생 모드", systemImage: editing ? "scissors" : "waveform")
                 Spacer()
                 if library.isBusy || library.isLoading { ProgressView().controlSize(.small) }
                 if !editing {

@@ -67,10 +67,12 @@ private struct TranscriptReader: View {
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
-            if expanded && library.underMemoryPressure {
+        CollapsibleSection("전사·회의록에서 바로 듣기", systemImage: "text.magnifyingglass", expanded: $expanded) {
+        } status: {
+        } detail: {
+            if library.underMemoryPressure {
                 Text("메모리 여유가 생기면 발화 검색을 다시 시작합니다.").font(.callout).foregroundStyle(.secondary)
-            } else if expanded {
+            } else {
                 contents
                     .onChange(of: input) { previous, current in
                         let changes = library.documentChanges(since: previous.revision)
@@ -84,12 +86,9 @@ private struct TranscriptReader: View {
                     .task(id: Filter(index: index?.id, query: query, speaker: speaker, names: names), priority: .utility) {
                         await search()
                     }
-                    .padding(.top, 10)
             }
-        } label: {
-            Label("전사·회의록에서 바로 듣기", systemImage: "text.magnifyingglass").font(.headline)
         }
-        .padding(16).card()
+        .padding(20).card()
         .sheet(item: $editor) { target in
             TranscriptEditView(library: library, notes: notes, recording: recording, target: target)
         }
@@ -98,6 +97,7 @@ private struct TranscriptReader: View {
             if !value.isEmpty { expanded = true }
         }
         .onChange(of: expanded) { _, visible in
+            // 접으면 내용 뷰가 사라지고, 다시 펼칠 때 내용 뷰의 로드 작업이 새로 시작된다.
             if !visible { index = nil; results = [] }
         }
         .onChange(of: library.underMemoryPressure) { _, limited in

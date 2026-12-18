@@ -81,7 +81,7 @@ struct MeetingCaptureList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("화면 캡처 \(library.captures.count)장", systemImage: "camera").font(.headline)
+                SectionTitle("화면 캡처 \(library.captures.count)장", systemImage: "camera")
                 Spacer()
             }
             ScrollViewReader { scroll in
@@ -99,7 +99,7 @@ struct MeetingCaptureList: View {
             }
             if let capture = library.captures.first(where: { $0.id == selected }) { detail(capture) }
         }
-        .padding(16).card()
+        .padding(20).card()
     }
 
     private func thumbnail(_ capture: MeetingCapture) -> some View {
