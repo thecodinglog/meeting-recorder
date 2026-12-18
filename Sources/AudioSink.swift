@@ -171,15 +171,15 @@ final class AudioSink: NSObject, @unchecked Sendable {
         do { try journal?.finish() }
         catch { errors.append("복구 원본 저장 실패: \(error.localizedDescription)") }
         let canRecover = errors.isEmpty
-        for (name, channels) in RecordingJournal.names {
-            let writer = channels == 1 ? microphone : system
+        for (name, isMicrophone) in RecordingJournal.names {
+            let writer = isMicrophone ? microphone : system
             guard writer.receivedFrames > 0 else { continue }
             if let track = await writer.finish() {
                 tracks.append(track)
             } else if canRecover, let journal {
                 // 인코더가 밀려도 캡처 큐에서 기다리거나 버퍼를 쌓지 않는다.
                 do {
-                    let track = try await RecordingRecovery.restoreTrack(name: name, channels: channels,
+                    let track = try await RecordingRecovery.restoreTrack(name: name,
                         directory: journal.directory, destination: writer.url, expectedFrames: writer.receivedFrames)
                     tracks.append(track)
                 } catch { errors.append("\(name) 복구 실패: \(error.localizedDescription)") }

@@ -100,7 +100,12 @@ struct MeterReader<Content: View>: View {
         @ObservedObject var meter: RecordingMeter
         let content: (String, Float, Float) -> Content
 
-        var body: some View { content(meter.elapsedText, meter.systemLevel, meter.micLevel) }
+        // 보이는 동안만 Recorder가 0.2초 주기로 값을 갱신한다.
+        var body: some View {
+            content(meter.elapsedText, meter.systemLevel, meter.micLevel)
+                .onAppear { meter.addLiveViewer() }
+                .onDisappear { meter.removeLiveViewer() }
+        }
     }
 }
 

@@ -37,7 +37,8 @@ enum AudioSamples {
                 memcpy(dst, src.advanced(by: first * stride), count * stride)
             }
         }
-        return try copy(pcm.audioBufferList, format: format, frames: count,
+        // 잘라낸 PCM은 원본과 배치가 같으므로 원본 형식 설명을 그대로 쓴다.
+        return try copy(pcm.audioBufferList, description: description, frames: count,
                         time: CMTimeAdd(start, CMTime(value: Int64(first), timescale: rate)))
     }
 
@@ -52,18 +53,28 @@ enum AudioSamples {
             guard let data = buffer.mData else { throw CaptureFailure.message("무음 버퍼가 비어 있습니다.") }
             memset(data, 0, Int(buffer.mDataByteSize))
         }
-        return try copy(pcm.audioBufferList, format: pcm.format, frames: sample.numSamples,
+        return try copy(pcm.audioBufferList, description: description, frames: sample.numSamples,
                         time: sample.presentationTimeStamp)
     }
 
-    /// HAL 버퍼는 콜백 뒤 재사용되므로 CMSampleBuffer가 소유하는 메모리로 복사한다.
-    static func copy(_ data: UnsafePointer<AudioBufferList>, format: AVAudioFormat,
-                     frames: Int, time: CMTime) throws -> CMSampleBuffer {
+    /// 버퍼마다 만들지 않도록 호출처가 한 번 만들어 재사용한다. CMFormatDescription은 불변이라 스레드 간 공유해도 된다.
+    static func description(for format: AVAudioFormat) throws -> CMAudioFormatDescription {
         var description: CMAudioFormatDescription?
         try checkAudio(CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault,
             asbd: format.streamDescription, layoutSize: 0, layout: nil, magicCookieSize: 0,
             magicCookie: nil, extensions: nil, formatDescriptionOut: &description), "오디오 형식 생성")
         guard let description else { throw CaptureFailure.message("오디오 형식이 없습니다.") }
+        return description
+    }
+
+    static func copy(_ data: UnsafePointer<AudioBufferList>, format: AVAudioFormat,
+                     frames: Int, time: CMTime) throws -> CMSampleBuffer {
+        try copy(data, description: description(for: format), frames: frames, time: time)
+    }
+
+    /// HAL 버퍼는 콜백 뒤 재사용되므로 CMSampleBuffer가 소유하는 메모리로 복사한다.
+    static func copy(_ data: UnsafePointer<AudioBufferList>, description: CMAudioFormatDescription,
+                     frames: Int, time: CMTime) throws -> CMSampleBuffer {
         var sample: CMSampleBuffer?
         try checkAudio(CMAudioSampleBufferCreateWithPacketDescriptions(allocator: kCFAllocatorDefault,
             dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
@@ -83,6 +94,11 @@ enum AudioSamples {
 final class AudioNormalizer {
     private let target: AVAudioFormat
     private var converter: AVAudioConverter?
+    // 같은 형식이 이어지는 동안 버퍼마다 형식·출력 버퍼를 새로 만들지 않는다.
+    private var inputDescription: CMAudioFormatDescription?
+    private var inputFormat: AVAudioFormat?
+    private var targetDescription: CMAudioFormatDescription?
+    private var output: AVAudioPCMBuffer?
 
     init(channels: AVAudioChannelCount) {
         target = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: channels)!
@@ -94,7 +110,15 @@ final class AudioNormalizer {
         guard let description = sample.formatDescription else {
             throw CaptureFailure.message("입력 오디오 형식이 없습니다.")
         }
-        let inputFormat = AVAudioFormat(cmAudioFormatDescription: description)
+        let inputFormat: AVAudioFormat
+        if let cached = self.inputFormat, let previous = inputDescription,
+           previous === description || CMFormatDescriptionEqual(previous, otherFormatDescription: description) {
+            inputFormat = cached
+        } else {
+            inputFormat = AVAudioFormat(cmAudioFormatDescription: description)
+            inputDescription = description
+            self.inputFormat = inputFormat
+        }
         if inputFormat == target {
             converter = nil
             return sample
@@ -105,9 +129,14 @@ final class AudioNormalizer {
         }
         guard let converter else { throw CaptureFailure.message("오디오 변환기를 만들지 못했습니다.") }
         let capacity = AVAudioFrameCount(ceil(Double(sample.numSamples) * target.sampleRate / inputFormat.sampleRate) + 32)
-        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
+        // 결과는 copy가 새 메모리로 복사하므로 출력 버퍼는 다음 변환에 다시 쓴다.
+        if self.output.map({ $0.frameCapacity < capacity }) ?? true {
+            self.output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity)
+        }
+        guard let output = self.output else {
             throw CaptureFailure.message("오디오 변환 버퍼를 만들지 못했습니다.")
         }
+        output.frameLength = 0
         try sample.withAudioBufferList { buffers, _ in
             guard let input = AVAudioPCMBuffer(pcmFormat: inputFormat, bufferListNoCopy: buffers.unsafePointer) else {
                 throw CaptureFailure.message("입력 오디오 버퍼를 읽지 못했습니다.")
@@ -129,7 +158,9 @@ final class AudioNormalizer {
             if status == .error { throw CaptureFailure.message("오디오 형식을 변환하지 못했습니다.") }
         }
         guard output.frameLength > 0 else { return nil }
-        return try AudioSamples.copy(output.audioBufferList, format: target,
+        if targetDescription == nil { targetDescription = try AudioSamples.description(for: target) }
+        guard let targetDescription else { throw CaptureFailure.message("오디오 형식이 없습니다.") }
+        return try AudioSamples.copy(output.audioBufferList, description: targetDescription,
                                      frames: Int(output.frameLength), time: sample.presentationTimeStamp)
     }
 }

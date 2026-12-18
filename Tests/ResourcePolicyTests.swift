@@ -19,7 +19,7 @@ struct RecordingAlertTests {
     }
 
     @Test func diskEstimateReservesSpaceAndChangesWithChannelCount() {
-        let bytes: Int64 = 256 * 1_024 * 1_024 + 340_000 * 60 * 30
+        let bytes: Int64 = 256 * 1_024 * 1_024 + 140_000 * 60 * 30
         #expect(RecordingAlertState.remainingMinutes(bytes: bytes, withMicrophone: true) == 30)
         #expect(RecordingAlertState.remainingMinutes(bytes: bytes, withMicrophone: false) > 30)
         #expect(RecordingAlertState.remainingMinutes(bytes: 1024, withMicrophone: true) == 0)

@@ -1,15 +1,21 @@
+import Accelerate
 import AVFoundation
 import Darwin
 
 /// M4A의 종료 처리와 독립적인 append-only PCM 기록. 완전한 마지막 버퍼까지 복구한다.
-/// AudioSink.queue에서 사용한다. 임시 원본은 48kHz/16bit, 두 입력 합계 약 1GB/시간이다.
+/// AudioSink.queue에서 사용한다. 임시 원본은 24kHz 모노 16bit, 두 입력 합계 약 350MB/시간이다.
 final class RecordingJournal {
     static let directoryName = ".recording-recovery"
-    static let names = [("시스템", 2), ("마이크", 1)]
-    static let magic: UInt32 = 0x3152434D // MCR1, little endian
+    /// 파일 이름과 입력 종류. 시스템 소리도 모노로 합쳐 저장한다.
+    static let names: [(name: String, microphone: Bool)] = [("시스템", false), ("마이크", true)]
+    static let magic: UInt32 = 0x3252434D // MCR2, little endian
+    static let legacyMagic: UInt32 = 0x3152434D // MCR1: 이전 버전의 48kHz 원본
+    static let headerSize = 28
+    static let legacyHeaderSize = 20
+    static let sampleRate = 24_000
     let directory: URL
     private let lease: RecordingRecoveryLease
-    private var files: [String: FileHandle] = [:]
+    private var tracks: [String: JournalTrack] = [:]
     private var lastSync = ProcessInfo.processInfo.systemUptime
 
     init(folder: URL) throws {
@@ -19,7 +25,9 @@ final class RecordingJournal {
     }
 
     func append(_ sample: CMSampleBuffer, microphone: Bool) throws {
-        let (name, channels) = Self.names[microphone ? 1 : 0]
+        let name = Self.names[microphone ? 1 : 0].name
+        // AudioNormalizer가 맞춘 입력 형식. 시스템은 2채널, 마이크는 1채널이다.
+        let channels = microphone ? 1 : 2
         guard let asbd = sample.formatDescription?.audioStreamBasicDescription,
               asbd.mSampleRate == 48_000, asbd.mChannelsPerFrame == channels,
               asbd.mBitsPerChannel == 32, asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0,
@@ -27,41 +35,23 @@ final class RecordingJournal {
               sample.numSamples > 0, sample.numSamples <= 480_000 else {
             throw RecordingError.invalid("복구용 오디오 형식이 올바르지 않습니다.")
         }
-        let file: FileHandle
-        if let existing = files[name] { file = existing }
+        let track: JournalTrack
+        if let existing = tracks[name] { track = existing }
         else {
             let url = directory.appendingPathComponent(name + ".pcm")
             // 기존 복구 원본을 덮어쓰지 않는다.
             try Data().write(to: url, options: .withoutOverwriting)
-            file = try FileHandle(forWritingTo: url)
-            files[name] = file
+            track = JournalTrack(file: try FileHandle(forWritingTo: url))
+            tracks[name] = track
         }
-        var record = Data()
-        record.reserveCapacity(20 + sample.numSamples * channels * 2)
-        record.appendLittleEndian(Self.magic)
-        record.appendLittleEndian(UInt32(channels))
-        record.appendLittleEndian(UInt32(sample.numSamples))
-        record.appendLittleEndian(sample.presentationTimeStamp.seconds.bitPattern)
         try sample.withAudioBufferList { buffers, _ in
             guard buffers.count == channels,
                   buffers.allSatisfy({ $0.mData != nil && Int($0.mDataByteSize) >= sample.numSamples * 4 }) else {
                 throw RecordingError.invalid("복구용 오디오 버퍼를 읽지 못했습니다.")
             }
-            let sources = buffers.map { $0.mData!.assumingMemoryBound(to: Float.self) }
-            record.count += sample.numSamples * channels * 2
-            record.withUnsafeMutableBytes { raw in
-                for frame in 0..<sample.numSamples {
-                    for channel in 0..<channels {
-                        let value = sources[channel][frame]
-                        let scaled = value.isFinite ? min(max(value * 32768, -32768), 32767) : 0
-                        raw.storeBytes(of: Int16(scaled).littleEndian,
-                            toByteOffset: 20 + (frame * channels + channel) * 2, as: Int16.self)
-                    }
-                }
-            }
+            try track.append(buffers.map { UnsafePointer($0.mData!.assumingMemoryBound(to: Float.self)) },
+                             frames: sample.numSamples, time: sample.presentationTimeStamp.seconds)
         }
-        // 한 버퍼의 헤더와 음성을 같이 쓴다. 중간에서 죽으면 불완전한 꼬리만 제외한다.
-        try file.write(contentsOf: record)
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastSync >= 1 {
             try synchronize()
@@ -69,19 +59,148 @@ final class RecordingJournal {
     }
 
     func synchronize() throws {
-        for file in files.values { try file.synchronize() }
+        for track in tracks.values { try track.file.synchronize() }
         lastSync = ProcessInfo.processInfo.systemUptime
     }
 
+    /// 필터에 남은 마지막 입력까지 쓴 뒤 닫는다.
     func finish() throws {
-        for file in files.values { try file.synchronize(); try file.close() }
-        files.removeAll()
+        for track in tracks.values { try track.flush() }
+        for track in tracks.values { try track.file.synchronize(); try track.file.close() }
+        tracks.removeAll()
     }
 
     func complete(tracks: [Track], folder: URL) throws {
         try RecordingRecovery.saveOffsets(tracks, in: folder)
         try RecordingRecovery.commit(directory: directory, folder: folder,
             outputs: tracks.map(\.url) + [folder.appendingPathComponent("전체.m4a")])
+    }
+
+    /// 10kHz 저역 통과(Blackman 창, 63탭). 24kHz로 줄일 때 접힘 잡음을 막는다.
+    static let taps: [Float] = {
+        let count = 63
+        let cutoff = 10_000.0 / 48_000
+        let values = (0..<count).map { index -> Double in
+            let x = Double(index - count / 2)
+            let sinc = x == 0 ? 2 * cutoff : sin(2 * .pi * cutoff * x) / (.pi * x)
+            let phase = 2 * .pi * Double(index) / Double(count - 1)
+            return sinc * (0.42 - 0.5 * cos(phase) + 0.08 * cos(2 * phase))
+        }
+        let sum = values.reduce(0, +)
+        return values.map { Float($0 / sum) }
+    }()
+}
+
+/// 한 입력의 복구 원본. 모노로 합친 뒤 버퍼 경계의 필터 이력을 유지하며 48kHz를 24kHz로 줄인다.
+/// 레코드 시각은 연속 구간의 첫 입력 시각과 출력 프레임 수로 계산해 누적 오차가 없다.
+private final class JournalTrack {
+    let file: FileHandle
+    private static let delay = (RecordingJournal.taps.count - 1) / 2
+    // 아직 출력 중심을 지나지 않은 48kHz 입력. 앞쪽 delay개는 필터 이력(구간 시작에서는 0)이다.
+    private var history: [Float] = []
+    private var output: [Float] = []
+    private var record = Data()
+    private var origin: Double?
+    private var received: Int64 = 0  // 구간에 넣은 48kHz 프레임(짧은 공백의 무음 포함)
+    private var emitted: Int64 = 0   // 구간에서 쓴 24kHz 프레임
+    private var pending: Int = 0     // 아직 레코드에 적지 않은 입력 프레임. 저장 검증에 쓴다.
+
+    init(file: FileHandle) { self.file = file }
+
+    func append(_ channels: [UnsafePointer<Float>], frames: Int, time: Double) throws {
+        pending += frames
+        var skip = 0
+        if let origin {
+            let position = ((time - origin) * 48_000).rounded()
+            guard position.isFinite, abs(position) < Double(Int64.max / 2) else {
+                throw RecordingError.invalid("복구 원본의 녹음 시각이 올바르지 않습니다.")
+            }
+            // 복원 규칙과 같게 겹친 앞부분은 버리고 짧은 공백은 무음으로 채운다.
+            // 필터 길이보다 긴 공백은 구간을 끊고 복원할 때 무음으로 채운다.
+            let gap = Int64(position) - received
+            if gap > Int64(RecordingJournal.taps.count) {
+                try flush()
+            } else if gap > 0 {
+                history.append(contentsOf: repeatElement(0, count: Int(gap)))
+                received += gap
+            } else if gap < 0 {
+                skip = Int(min(-gap, Int64(frames)))
+            }
+        }
+        if origin == nil {
+            origin = time
+            received = 0
+            emitted = 0
+            history.removeAll(keepingCapacity: true)
+            history.append(contentsOf: repeatElement(0, count: Self.delay))
+        }
+        let count = frames - skip
+        guard count > 0 else { return }
+        let start = history.count
+        history.append(contentsOf: repeatElement(0, count: count))
+        history.withUnsafeMutableBufferPointer { buffer in
+            let tail = buffer.baseAddress! + start
+            let n = vDSP_Length(count)
+            if channels.count == 2 {
+                var half: Float = 0.5
+                vDSP_vasm(channels[0] + skip, 1, channels[1] + skip, 1, &half, tail, 1, n)
+            } else {
+                tail.update(from: channels[0] + skip, count: count)
+            }
+            var sum: Float = 0
+            vDSP_sve(tail, 1, &sum, n)
+            if !sum.isFinite {
+                for index in 0..<count where !tail[index].isFinite { tail[index] = 0 }
+            }
+        }
+        received += Int64(count)
+        try emit()
+    }
+
+    /// 구간 끝을 0으로 채워 남은 입력을 모두 출력한다.
+    func flush() throws {
+        guard origin != nil else { return }
+        history.append(contentsOf: repeatElement(0, count: Self.delay))
+        try emit()
+        origin = nil
+    }
+
+    private func emit() throws {
+        let length = RecordingJournal.taps.count
+        guard let origin, history.count >= length else { return }
+        let count = (history.count - length) / 2 + 1
+        if output.count < count { output = [Float](repeating: 0, count: count) }
+        let size = RecordingJournal.headerSize + count * 2
+        if record.count != size { record.count = size }
+        history.withUnsafeBufferPointer { input in
+            output.withUnsafeMutableBufferPointer { result in
+                let values = result.baseAddress!
+                let n = vDSP_Length(count)
+                vDSP_desamp(input.baseAddress!, 2, RecordingJournal.taps, values, n, vDSP_Length(length))
+                var scale: Float = 32_768
+                var low: Float = -32_768
+                var high: Float = 32_767
+                vDSP_vsmul(values, 1, &scale, values, 1, n)
+                vDSP_vclip(values, 1, &low, &high, values, 1, n)
+                record.withUnsafeMutableBytes { raw in
+                    let time = origin + Double(emitted) / Double(RecordingJournal.sampleRate)
+                    raw.storeBytes(of: RecordingJournal.magic.littleEndian, toByteOffset: 0, as: UInt32.self)
+                    raw.storeBytes(of: UInt32(1).littleEndian, toByteOffset: 4, as: UInt32.self)
+                    raw.storeBytes(of: UInt32(count).littleEndian, toByteOffset: 8, as: UInt32.self)
+                    raw.storeBytes(of: UInt32(pending).littleEndian, toByteOffset: 12, as: UInt32.self)
+                    raw.storeBytes(of: UInt32(RecordingJournal.sampleRate).littleEndian, toByteOffset: 16, as: UInt32.self)
+                    raw.storeBytes(of: time.bitPattern.littleEndian, toByteOffset: 20, as: UInt64.self)
+                    // Apple 플랫폼은 little endian이라 변환 결과를 그대로 쓴다.
+                    let pcm = (raw.baseAddress! + RecordingJournal.headerSize).assumingMemoryBound(to: Int16.self)
+                    vDSP_vfix16(values, 1, pcm, 1, n)
+                }
+            }
+        }
+        // 한 버퍼의 헤더와 음성을 같이 쓴다. 중간에서 죽으면 불완전한 꼬리만 제외한다.
+        try file.write(contentsOf: record)
+        pending = 0
+        emitted += Int64(count)
+        history.removeFirst(count * 2)
     }
 }
 
@@ -131,8 +250,10 @@ enum RecordingRecovery {
                         result.failures[folder.resolvingSymlinksInPath().standardizedFileURL] = error.localizedDescription
                     }
                 }
+            } catch CocoaError.fileReadNoSuchFile {
+                // 존재하지 않는 과거 저장 위치나 아직 쓰지 않은 보호 폴더는 일반 목록 조회와 마찬가지로 조용히 건너뛴다.
+                continue
             } catch {
-                // 존재하지 않는 과거 저장 위치는 일반 목록 조회와 마찬가지로 건너뛴다.
                 audioLog.error("복구 폴더 조회 실패: \(error.localizedDescription, privacy: .public)")
             }
         }
@@ -198,12 +319,12 @@ enum RecordingRecovery {
     private static func render(directory: URL, into stage: URL) async throws -> [Track] {
         let fm = FileManager.default
         var tracks: [Track] = []
-        for (name, channels) in RecordingJournal.names {
+        for (name, _) in RecordingJournal.names {
             let source = directory.appendingPathComponent(name + ".pcm")
             guard fm.fileExists(atPath: source.path) else { continue }
             guard RecordingSpace.File(source) != nil else { throw RecoveryShelf.changed }
             let output = stage.appendingPathComponent(name + ".m4a")
-            if let track = try await exportTrack(source: source, channels: channels, output: output) {
+            if let track = try await exportTrack(source: source, output: output) {
                 tracks.append(track)
             }
         }
@@ -282,12 +403,12 @@ enum RecordingRecovery {
         return destination
     }
 
-    static func restoreTrack(name: String, channels: Int, directory: URL, destination: URL,
+    static func restoreTrack(name: String, directory: URL, destination: URL,
                              expectedFrames: Int64) async throws -> Track {
         let output = directory.appendingPathComponent(UUID().uuidString + ".m4a")
         defer { try? FileManager.default.removeItem(at: output) }
         let source = directory.appendingPathComponent(name + ".pcm")
-        guard let track = try await exportTrack(source: source, channels: channels, output: output,
+        guard let track = try await exportTrack(source: source, output: output,
                                                 expectedFrames: expectedFrames) else {
             throw RecordingError.invalid("복구할 음성이 없습니다.")
         }
@@ -297,11 +418,11 @@ enum RecordingRecovery {
         return Track(url: destination, startTime: track.startTime)
     }
 
-    private static func exportTrack(source: URL, channels: Int, output: URL, expectedFrames: Int64? = nil) async throws -> Track? {
+    private static func exportTrack(source: URL, output: URL, expectedFrames: Int64? = nil) async throws -> Track? {
         let caf = output.deletingPathExtension().appendingPathExtension("caf")
         defer { try? FileManager.default.removeItem(at: caf) }
         guard let start = try await Task.detached(priority: .utility, operation: {
-            try decode(source: source, to: caf, channels: channels, expectedFrames: expectedFrames)
+            try decode(source: source, to: caf, expectedFrames: expectedFrames)
         }).value else { return nil }
         try await Mixer.mix([Track(url: caf, startTime: start)], to: output)
         return Track(url: output, startTime: start)
@@ -331,61 +452,92 @@ enum RecordingRecovery {
         try JSONEncoder().encode(offsets).write(to: folder.appendingPathComponent(".tracks.json"), options: .atomic)
     }
 
-    /// 각 레코드: magic(4), 채널(4), 프레임(4), host time Double(8), interleaved Int16 PCM.
+    /// MCR2 레코드: magic(4), 채널(4), 프레임(4), 입력 48kHz 프레임(4), 샘플레이트(4), host time Double(8), Int16 PCM.
+    /// MCR1(이전 버전): magic(4), 채널(4), 프레임(4), host time Double(8), 48kHz interleaved Int16 PCM.
     /// 마지막 레코드가 쓰다 만 상태이면 앞의 완전한 레코드까지만 사용한다.
-    static func decode(source: URL, to output: URL, channels: Int, expectedFrames: Int64? = nil) throws -> CMTime? {
+    /// expectedFrames는 48kHz 입력 프레임 수로 비교한다.
+    static func decode(source: URL, to output: URL, expectedFrames: Int64? = nil) throws -> CMTime? {
         let reader = try FileHandle(forReadingFrom: source)
         defer { try? reader.close() }
-        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: AVAudioChannelCount(channels))!
-        var settings = format.settings
-        settings[AVLinearPCMIsNonInterleaved] = false
-        let destination = try AVAudioFile(forWriting: output, settings: settings)
+        var destination: AVAudioFile?
+        var layout: (magic: UInt32, channels: Int, rate: Int)?
+        var format: AVAudioFormat?
+        var silence: AVAudioPCMBuffer?
+        var samples: [Int16] = []
         var origin: Double?
         var written: Int64 = 0
         var received: Int64 = 0
         while try autoreleasepool(invoking: {
-            guard let header = try reader.readExactly(20) else { return false }
-            let magic: UInt32 = header.integer(at: 0)
-            let storedChannels: UInt32 = header.integer(at: 4)
-            let count: UInt32 = header.integer(at: 8)
-            let bits: UInt64 = header.integer(at: 12)
+            guard let prefix = try reader.readExactly(4) else { return false }
+            let magic: UInt32 = prefix.integer(at: 0)
+            let size = magic == RecordingJournal.magic ? RecordingJournal.headerSize
+                : magic == RecordingJournal.legacyMagic ? RecordingJournal.legacyHeaderSize : 0
+            guard size > 0 else { throw RecordingError.invalid("복구 원본의 오디오 헤더가 손상되었습니다.") }
+            guard let header = try reader.readExactly(size - 4) else { return false }
+            let storedChannels: UInt32 = header.integer(at: 0)
+            let count: UInt32 = header.integer(at: 4)
+            let legacy = magic == RecordingJournal.legacyMagic
+            let inputFrames: UInt32 = legacy ? count : header.integer(at: 8)
+            let storedRate: UInt32 = legacy ? 48_000 : header.integer(at: 12)
+            let bits: UInt64 = header.integer(at: legacy ? 8 : 16)
             let time = Double(bitPattern: bits)
-            guard magic == RecordingJournal.magic, storedChannels == channels,
+            let channels = Int(storedChannels)
+            let rate = Int(storedRate)
+            guard (1...2).contains(channels), (8_000...192_000).contains(rate),
                   count > 0, count <= 480_000, time.isFinite, time >= 0 else {
                 throw RecordingError.invalid("복구 원본의 오디오 헤더가 손상되었습니다.")
             }
+            if let layout {
+                guard layout == (magic, channels, rate) else {
+                    throw RecordingError.invalid("복구 원본의 오디오 헤더가 손상되었습니다.")
+                }
+            } else {
+                layout = (magic, channels, rate)
+                let pcmFormat = AVAudioFormat(standardFormatWithSampleRate: Double(rate),
+                                              channels: AVAudioChannelCount(channels))!
+                var settings = pcmFormat.settings
+                settings[AVLinearPCMIsNonInterleaved] = false
+                destination = try AVAudioFile(forWriting: output, settings: settings)
+                format = pcmFormat
+            }
+            guard let destination, let format else { return false }
             guard let payload = try reader.readExactly(Int(count) * channels * 2) else { return false }
-            received += Int64(count)
+            received += Int64(inputFrames)
             if origin == nil { origin = time }
-            let position = ((time - origin!) * 48_000).rounded()
+            let position = ((time - origin!) * Double(rate)).rounded()
             guard position.isFinite, position >= 0, position < Double(Int64.max / 2) else {
                 throw RecordingError.invalid("복구 원본의 녹음 시각이 올바르지 않습니다.")
             }
             let frame = Int64(position)
             // 입력이 잠시 끊겼던 구간은 무음으로 유지한다. 비정상적인 큰 간격은 원본 보관 후 실패한다.
-            guard frame - written <= 48_000 * 60 * 60 else {
+            guard frame - written <= Int64(rate) * 60 * 60 else {
                 throw RecordingError.invalid("복구 원본에 1시간을 넘는 입력 공백이 있습니다.")
             }
             while written < frame {
-                let gap = AVAudioFrameCount(min(frame - written, 48_000))
-                let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: gap)!
-                silence.frameLength = gap
-                for channel in 0..<channels { memset(silence.floatChannelData![channel], 0, Int(gap) * 4) }
-                try destination.write(from: silence)
-                written += Int64(gap)
+                if silence == nil {
+                    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate))!
+                    buffer.frameLength = buffer.frameCapacity
+                    for channel in 0..<channels { memset(buffer.floatChannelData![channel], 0, rate * 4) }
+                    silence = buffer
+                }
+                silence!.frameLength = AVAudioFrameCount(min(frame - written, Int64(rate)))
+                try destination.write(from: silence!)
+                written += Int64(silence!.frameLength)
             }
             let skip = Int(min(max(written - frame, 0), Int64(count)))
             let frames = Int(count) - skip
             guard frames > 0 else { return true }
             let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
             pcm.frameLength = AVAudioFrameCount(frames)
-            payload.withUnsafeBytes { raw in
-                for index in 0..<frames {
-                    for channel in 0..<channels {
-                        let offset = ((index + skip) * channels + channel) * 2
-                        let value = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: Int16.self))
-                        pcm.floatChannelData![channel][index] = Float(value) / 32768
-                    }
+            if samples.count < Int(count) * channels { samples = [Int16](repeating: 0, count: Int(count) * channels) }
+            samples.withUnsafeMutableBytes { _ = payload.copyBytes(to: $0) }
+            samples.withUnsafeBufferPointer { values in
+                var scale: Float = 1 / 32_768
+                for channel in 0..<channels {
+                    let target = pcm.floatChannelData![channel]
+                    vDSP_vflt16(values.baseAddress! + skip * channels + channel, vDSP_Stride(channels),
+                                target, 1, vDSP_Length(frames))
+                    vDSP_vsmul(target, 1, &scale, target, 1, vDSP_Length(frames))
                 }
             }
             try destination.write(from: pcm)
@@ -400,10 +552,6 @@ enum RecordingRecovery {
 }
 
 private extension Data {
-    mutating func appendLittleEndian<T: FixedWidthInteger>(_ value: T) {
-        var value = value.littleEndian
-        Swift.withUnsafeBytes(of: &value) { append(contentsOf: $0) }
-    }
     func integer<T: FixedWidthInteger>(at offset: Int) -> T {
         withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: T.self)) }
     }

@@ -50,7 +50,11 @@ final class RecordingFloatingPanel {
         self.panel = nil
         panel.orderOut(nil)
         // 작은 창 안의 닫기·정지 버튼에서 호출될 수 있으므로 클릭 처리가 끝난 뒤 해제한다.
-        DispatchQueue.main.async { panel.close() }
+        // 창을 닫기만 하면 SwiftUI의 onDisappear가 오지 않아 미터 관찰자 수가 남으므로 뷰를 먼저 뗀다.
+        DispatchQueue.main.async {
+            panel.contentView = nil
+            panel.close()
+        }
     }
 }
 

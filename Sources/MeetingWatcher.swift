@@ -57,6 +57,11 @@ final class MeetingWatcher: ObservableObject {
     static let phoneAutoRecordKey = "autoRecordPhoneCalls"
     static let autoStopSeconds = 120
     static let promptSeconds = 60
+    /// 회의 앱이 마이크를 쓰는 것이 보이면 빠르게, 장치만 켜져 있으면(재생 중인 헤드셋, 녹음 중) 느리게 확인한다.
+    static let fastPollSeconds: TimeInterval = 2
+    static let slowPollSeconds: TimeInterval = 6
+    /// 장치가 막 켜진 직후에는 앱의 입력 상태가 늦게 잡힐 수 있어 잠시 빠르게 확인한다.
+    static let fastGraceSeconds: TimeInterval = 5
 
     static var defaults: [String: Any] {
         var values: [String: Any] = [enabledKey: true, autoStopKey: true, phoneAutoRecordKey: true]
@@ -90,13 +95,22 @@ final class MeetingWatcher: ObservableObject {
     private let micUsage: any MicUsageQuerying
     private let micActivity: any MicActivityMonitoring
     private var defaultsObserver: NSObjectProtocol?
+    private var settingsSignature: [String]?
     private var promptKind: PromptKind?
     private var promptTask: Task<Void, Never>?
+    private(set) var pollInterval: TimeInterval?
+    private var fastUntil: TimeInterval = 0
+    private var lastPoll: TimeInterval = -.infinity
+    /// 회의가 감지되기 전부터 하던 녹음은 회의가 끝나도 자동 정지하지 않는다.
+    private(set) var recordingPredatesMeeting = false
+    private let now: () -> TimeInterval
 
     init(defaults: UserDefaults = .standard,
          micActivity: (any MicActivityMonitoring)? = nil,
-         micUsage: (any MicUsageQuerying)? = nil) {
+         micUsage: (any MicUsageQuerying)? = nil,
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.defaults = defaults
+        self.now = now
         self.micActivity = micActivity ?? MicActivity()
         self.micUsage = micUsage ?? MicUsage()
         self.micActivity.onChange = { [weak self] in self?.micActivityChanged() }
@@ -111,13 +125,26 @@ final class MeetingWatcher: ObservableObject {
     func attach(_ recorder: any MeetingRecordingControl) {
         self.recorder = recorder
         // 설정에서 감지를 켜고 끌 때 리스너와 타이머도 함께 켜고 끈다.
+        // 창 위치 저장처럼 감지와 무관한 설정 변경은 건너뛴다.
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.updateDetection() }
+            Task { @MainActor in
+                guard let self else { return }
+                let signature = self.currentSettingsSignature
+                guard signature != self.settingsSignature else { return }
+                self.updateDetection()
+            }
         }
         updateDetection()
+    }
+
+    /// 감지 대상을 정하는 설정만 모은다.
+    private var currentSettingsSignature: [String] {
+        [Self.enabledKey, Self.phoneAutoRecordKey].map { "\($0)=\(defaults.bool(forKey: $0))" }
+            + Self.apps.map { "\($0.key)=\(defaults.bool(forKey: $0.key))" }
+            + (defaults.stringArray(forKey: "detectExtraPrefixes") ?? [])
     }
 
     private var candidates: [(name: String, prefixes: [String])] {
@@ -139,8 +166,11 @@ final class MeetingWatcher: ObservableObject {
     // MARK: - 켜고 끄기
 
     /// 대기 중에는 아무 타이머도 돌리지 않는다. 마이크 장치가 켜지면 Core Audio가 알려 주고(MicActivity),
-    /// 그때부터 어떤 앱이 쓰는지 2초마다 확인한다. 알림을 걸 수 없으면 예전처럼 늘 2초마다 확인한다.
+    /// 그때부터 어떤 앱이 쓰는지 확인한다. 회의 앱이 마이크를 쓰는 것이 보이면 2초, 장치만 켜져 있으면
+    /// (입출력 겸용 헤드셋으로 재생만 하는 중, 이 앱이 녹음 중) 6초마다 확인한다.
+    /// 알림을 전혀 걸 수 없으면 예전처럼 늘 2초마다 확인한다.
     func updateDetection() {
+        settingsSignature = currentSettingsSignature
         if isEnabled {
             if !micActivity.isListening { micActivity.start() }
             updatePolling()
@@ -149,42 +179,55 @@ final class MeetingWatcher: ObservableObject {
         }
     }
 
-    private var needsPolling: Bool {
-        guard isEnabled else { return false }
-        guard !micActivity.requiresPolling else { return true }
+    private var desiredInterval: TimeInterval? {
+        guard isEnabled else { return nil }
         // 제안 창의 응답 대기는 자체 Task가 관리한다. 창 때문에 오디오 조회를 계속하지 않는다.
-        return activeApp != nil || hits > 0 || micActivity.isAnyInputRunning
+        if activeApp != nil || hits > 0 || phoneEndMisses > 0 { return Self.fastPollSeconds }
+        if !micActivity.isListening { return Self.fastPollSeconds }
+        // 일부 장치만 알림 등록에 실패했다면 그 장치는 느린 주기로 보완한다.
+        guard micActivity.isAnyInputRunning || micActivity.requiresPolling else { return nil }
+        return now() < fastUntil ? Self.fastPollSeconds : Self.slowPollSeconds
     }
 
     private func updatePolling() {
-        let shouldPoll = needsPolling
-        if shouldPoll, timer == nil {
-            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.poll() }
-            }
-            // 정확히 2초일 필요가 없으므로 시스템이 다른 깨어남과 묶어 처리하게 둔다.
-            timer.tolerance = 0.5
-            RunLoop.main.add(timer, forMode: .common)
-            self.timer = timer
-            audioLog.info("회의 감지: 마이크가 켜져 2초 확인 시작")
-        } else if !shouldPoll, let timer {
-            timer.invalidate()
-            self.timer = nil
+        let interval = desiredInterval
+        guard interval != pollInterval else { return }
+        let previous = pollInterval
+        timer?.invalidate()
+        timer = nil
+        pollInterval = interval
+        guard let interval else {
             audioLog.info("회의 감지: 마이크가 꺼져 확인 중지, 대기")
+            return
+        }
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.poll() }
+        }
+        // 정확한 주기일 필요가 없으므로 시스템이 다른 깨어남과 묶어 처리하게 둔다.
+        timer.tolerance = interval / 4
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        if previous == nil {
+            audioLog.info("회의 감지: 마이크가 켜져 \(Int(interval), privacy: .public)초 확인 시작")
+        } else {
+            audioLog.debug("회의 감지: 확인 주기 \(Int(interval), privacy: .public)초로 변경")
         }
     }
 
-    /// 마이크 장치가 켜지거나 꺼졌다. 폴링을 새로 시작하면 바로 한 번 확인한다.
+    /// 마이크 장치나 오디오 프로세스가 바뀌었다. 느리게 확인하던 중이면 바로 한 번 확인하고 잠시 빠르게 본다.
     private func micActivityChanged() {
         guard isEnabled else { return }
-        let wasPolling = timer != nil
+        let wasFast = pollInterval == Self.fastPollSeconds
+        fastUntil = now() + Self.fastGraceSeconds
         updatePolling()
-        if !wasPolling, timer != nil { poll() }
+        if !wasFast, timer != nil, now() - lastPoll >= 1 { poll() }
     }
 
     private func stopDetection() {
         timer?.invalidate()
         timer = nil
+        pollInterval = nil
+        fastUntil = 0
         micActivity.stop()
         if activeApp != nil { activeApp = nil }
         if promptKind != nil { closePrompt() }
@@ -193,12 +236,15 @@ final class MeetingWatcher: ObservableObject {
         phoneAutoStarted = false
         phoneOwnsRecording = false
         phoneEndMisses = 0
+        recordingPredatesMeeting = false
     }
 
     /// 녹음이 멈추면 정지 제안 창을 닫는다.
     func recordingStopped() {
         // 수동 정지 후에도 같은 통화에서 자동 시작은 한 번만 한다.
         phoneOwnsRecording = false
+        // 회의 중 다시 시작한 녹음은 회의와 함께 끝나도 된다.
+        recordingPredatesMeeting = false
         if promptKind == .end { closePrompt() }
     }
 
@@ -206,6 +252,7 @@ final class MeetingWatcher: ObservableObject {
 
     func poll() {
         guard isEnabled else { return stopDetection() }
+        lastPoll = now()
         defer { updatePolling() }
         if promptKind == .start, recorder?.isRecording == true { closePrompt() }
 
@@ -220,6 +267,7 @@ final class MeetingWatcher: ObservableObject {
                 phoneAutoStarted = false
                 phoneEndMisses = 0
                 activeApp = nil
+                recordingPredatesMeeting = false
                 hits = 0
                 misses = 0
                 closePrompt()
@@ -247,6 +295,7 @@ final class MeetingWatcher: ObservableObject {
             }
             if activeApp == nil, hits >= 2 {
                 activeApp = name
+                recordingPredatesMeeting = recorder?.isRecording == true || recorder?.isStarting == true
                 meetingStarted(name)
             }
         } else {
@@ -256,7 +305,9 @@ final class MeetingWatcher: ObservableObject {
             if misses >= 5 {
                 activeApp = nil
                 phoneAutoStarted = false
-                meetingEnded(name)
+                let predates = recordingPredatesMeeting
+                recordingPredatesMeeting = false
+                meetingEnded(name, recordingPredatesMeeting: predates)
             }
         }
     }
@@ -296,12 +347,13 @@ final class MeetingWatcher: ObservableObject {
         }
     }
 
-    private func meetingEnded(_ name: String) {
+    private func meetingEnded(_ name: String, recordingPredatesMeeting: Bool) {
         audioLog.notice("회의 감지: \(name, privacy: .public) 끝")
         if promptKind == .start { closePrompt() }
         guard let recorder, recorder.isRecording else { return }
 
-        let autoStop = defaults.bool(forKey: Self.autoStopKey)
+        // 회의 전부터 하던 녹음(강의 등)은 자리를 비운 사이 멈추지 않도록 제안만 한다.
+        let autoStop = defaults.bool(forKey: Self.autoStopKey) && !recordingPredatesMeeting
         let deadline = autoStop ? Date().addingTimeInterval(Double(Self.autoStopSeconds)) : nil
         showPrompt(.end, MeetingPromptView(
             kind: .end,
@@ -348,6 +400,7 @@ final class MicActivity: MicActivityMonitoring {
     private let queue = DispatchQueue(label: "MeetingRecorder.mic-activity")
     private var deviceBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
     private var devicesBlock: AudioObjectPropertyListenerBlock?
+    private var processesBlock: AudioObjectPropertyListenerBlock?
     private var inputDevices: Set<AudioObjectID> = []
     private var runningDevices: Set<AudioObjectID> = []
 
@@ -375,6 +428,18 @@ final class MicActivity: MicActivityMonitoring {
         devicesBlock = block
         isListening = true
         syncDevices()
+        // 이미 켜진 입출력 겸용 장치에서 앱이 새로 소리를 쓰기 시작하면 장치 알림이 오지 않는다.
+        // 오디오 프로세스 목록이 바뀔 때도 알려 느린 확인 주기를 보완한다. 실패해도 장치 알림으로 동작한다.
+        var processes = Self.address(kAudioHardwarePropertyProcessObjectList)
+        let processBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.isListening else { return }
+                self.onChange?()
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &processes, queue, processBlock) == noErr {
+            processesBlock = processBlock
+        }
         audioLog.info("마이크 장치 알림 등록: \(self.deviceBlocks.count, privacy: .public)개 장치")
     }
 
@@ -385,6 +450,11 @@ final class MicActivity: MicActivityMonitoring {
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, devicesBlock)
         }
         devicesBlock = nil
+        if let processesBlock {
+            var processes = Self.address(kAudioHardwarePropertyProcessObjectList)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &processes, queue, processesBlock)
+        }
+        processesBlock = nil
         for (device, block) in deviceBlocks { remove(block, from: device) }
         deviceBlocks = [:]
         inputDevices = []
@@ -474,22 +544,36 @@ final class MicUsage: MicUsageQuerying {
         let alive = Set(processes)
         bundleIDs = bundleIDs.filter { alive.contains($0.key) }
         let detectPhone = prefixes.contains { $0.hasPrefix("com.apple.mobilephone") }
-        let phoneRunning = detectPhone && !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mobilephone").isEmpty
-        let faceTimeRunning = detectPhone && !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.FaceTime").isEmpty
+        // 실행 중인 앱 목록은 공유 통화 서비스가 실제로 마이크를 쓸 때만 한 번 조회한다.
+        var callApps: (phone: Bool, faceTime: Bool)?
         return processes.compactMap { process in
             let bundleID = bundleIDs[process] ?? Self.bundleID(of: process)
             bundleIDs[process] = bundleID.isEmpty ? nil : bundleID
-            let id = Self.detectionID(bundleID, phoneRunning: phoneRunning, faceTimeRunning: faceTimeRunning)
+            var id = bundleID
+            if detectPhone, Self.isSharedCallService(bundleID), Self.isRunningInput(process) {
+                if callApps == nil {
+                    callApps = (!NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mobilephone").isEmpty,
+                                !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.FaceTime").isEmpty)
+                }
+                id = Self.detectionID(bundleID, phoneRunning: callApps?.phone == true, faceTimeRunning: callApps?.faceTime == true)
+                return prefixes.contains(where: { id.hasPrefix($0) }) ? id : nil
+            }
             guard prefixes.contains(where: { id.hasPrefix($0) }), Self.isRunningInput(process) else { return nil }
             return id
         }
     }
 
+    private static let sharedCallServices = ["com.apple.avconferenced", "com.apple.videoconference",
+                                             "com.apple.telephonyutilities.callservicesd", "com.apple.callservicesd"]
+
+    static func isSharedCallService(_ id: String) -> Bool {
+        sharedCallServices.contains { id == $0 || id.hasPrefix($0 + ".") }
+    }
+
     /// OS에 따라 통화 마이크가 Phone 대신 공유 통화 서비스에 속한다.
     /// FaceTime도 열려 있어 주체를 구분할 수 없으면 공유 서비스로 자동 녹음하지 않는다.
     static func detectionID(_ id: String, phoneRunning: Bool, faceTimeRunning: Bool) -> String {
-        let shared = ["com.apple.avconferenced", "com.apple.videoconference", "com.apple.telephonyutilities.callservicesd", "com.apple.callservicesd"]
-        if phoneRunning, !faceTimeRunning, shared.contains(where: { id == $0 || id.hasPrefix($0 + ".") }) {
+        if phoneRunning, !faceTimeRunning, isSharedCallService(id) {
             return "com.apple.mobilephone.audio"
         }
         return id

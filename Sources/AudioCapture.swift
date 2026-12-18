@@ -168,6 +168,8 @@ private final class SystemAudioTap {
         guard let format = AVAudioFormat(streamDescription: &asbd), asbd.mBytesPerFrame > 0 else {
             throw CaptureFailure.message("시스템 오디오 형식을 읽지 못했습니다.")
         }
+        // 초당 약 100번 오는 콜백마다 형식 설명을 만들지 않는다.
+        let formatDescription = try AudioSamples.description(for: format)
         let aggregate: [String: Any] = [
             kAudioAggregateDeviceNameKey: "회의 녹음기 오디오 캡처",
             kAudioAggregateDeviceUIDKey: "local.cothe.MeetingRecorder.\(UUID().uuidString)",
@@ -192,7 +194,7 @@ private final class SystemAudioTap {
                                  CMTime(value: Int64(frames), timescale: CMTimeScale(asbd.mSampleRate)))
             guard !sink.discardingInput(at: pts) else { return }
             do {
-                let sample = try AudioSamples.copy(data, format: format, frames: frames, time: pts)
+                let sample = try AudioSamples.copy(data, description: formatDescription, frames: frames, time: pts)
                 sink.append(sample, microphone: false)
             } catch { sink.onStop?(error) }
         }, "시스템 오디오 입력 연결")

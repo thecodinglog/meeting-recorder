@@ -48,6 +48,42 @@ struct AudioCaptureTests {
         }
     }
 
+    /// 마이크 캡처 설정(48kHz Float32 모노 인터리브)은 목표 형식과 같다고 보고 변환 없이 통과한다.
+    @Test func interleavedMonoMicrophoneSkipsConverter() throws {
+        let interleaved = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: true)!
+        let pcm = AVAudioPCMBuffer(pcmFormat: interleaved, frameCapacity: 480)!
+        pcm.frameLength = 480
+        let sample = try AudioSamples.copy(pcm.audioBufferList, format: interleaved, frames: 480,
+                                           time: CMTime(seconds: 1, preferredTimescale: 48_000))
+        let converted = try #require(try AudioNormalizer(channels: 1).convert(sample))
+        #expect(converted === sample)
+    }
+
+    /// 변환 출력 버퍼를 재사용해도 앞서 돌려준 버퍼의 내용은 바뀌지 않는다.
+    @Test func reusedConverterOutputDoesNotAliasEarlierSamples() throws {
+        let normalizer = AudioNormalizer(channels: 1)
+        let loud = try #require(try normalizer.convert(tone(rate: 16_000, time: 100)))
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_600)!
+        pcm.frameLength = 1_600
+        memset(pcm.floatChannelData![0], 0, 1_600 * 4)
+        let quiet = try AudioSamples.copy(pcm.audioBufferList, format: format, frames: 1_600,
+                                          time: CMTime(seconds: 100.1, preferredTimescale: 1_000_000))
+        let silent = try #require(try normalizer.convert(quiet))
+        #expect(loud.formatDescription === silent.formatDescription)
+        func peak(_ sample: CMSampleBuffer) throws -> Float {
+            var peak: Float = 0
+            try sample.withAudioBufferList { buffers, _ in
+                let values = UnsafeBufferPointer(start: buffers[0].mData!.assumingMemoryBound(to: Float.self),
+                                                 count: sample.numSamples)
+                peak = values.map { abs($0) }.max() ?? 0
+            }
+            return peak
+        }
+        #expect(silent.numSamples > 0)
+        #expect(try peak(loud) > 0.2)
+    }
+
     @Test func separateTracksAndMixPreserveBothInputsAndStartOffset() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -144,7 +180,7 @@ struct AudioCaptureTests {
         #expect(result.errors.isEmpty)
         let recovered = folder.appendingPathComponent("복구.caf")
         let journal = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent("마이크.pcm")
-        let start = try RecordingRecovery.decode(source: journal, to: recovered, channels: 1)
+        let start = try RecordingRecovery.decode(source: journal, to: recovered)
         #expect(start?.seconds == 100)
         for url in [folder.appendingPathComponent("마이크.m4a"), recovered, folder.appendingPathComponent("시스템.m4a")] {
             let file = try AVAudioFile(forReading: url)
@@ -187,7 +223,7 @@ struct AudioCaptureTests {
         // 복구용 원본에도 끈 구간의 소리를 남기지 않는다.
         let recovered = folder.appendingPathComponent("복구.caf")
         let journal = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent("시스템.pcm")
-        _ = try RecordingRecovery.decode(source: journal, to: recovered, channels: 2)
+        _ = try RecordingRecovery.decode(source: journal, to: recovered)
         for url in [folder.appendingPathComponent("시스템.m4a"), recovered] {
             let file = try AVAudioFile(forReading: url)
             let rate = file.processingFormat.sampleRate
@@ -267,8 +303,10 @@ struct AudioBackpressureTests {
             sink.queue.sync { sink.append(sample, microphone: true) }
         }
         let source = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent("마이크.pcm")
+        // 첫 레코드 뒤를 잘라 다음 레코드 자리를 빈 공간으로 만든다.
+        let frames = try Data(contentsOf: source).subdata(in: 8..<12).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         let handle = try FileHandle(forWritingTo: source)
-        try handle.truncate(atOffset: 20 + 4800 * 2)
+        try handle.truncate(atOffset: UInt64(RecordingJournal.headerSize) + UInt64(frames) * 2)
         try handle.close()
         let result = await sink.finish()
         #expect(!result.errors.isEmpty)
@@ -277,7 +315,7 @@ struct AudioBackpressureTests {
         #expect(RecordingRecovery.isPending(in: folder))
     }
 
-    /// MR_AUDIO_PROBE=hour는 1시간 분량을 20배속으로 입력하고 임시 공간을 약 1.1GB 쓴다.
+    /// MR_AUDIO_PROBE=hour는 1시간 분량을 20배속으로 입력하고 임시 공간을 약 450MB 쓴다.
     /// realtime은 30초, sustained는 2분 동안 실제 속도로 입력한다. whisper만 로컬 모델을 실행한다.
     @Test func syntheticResourceProbe() async throws {
         guard let mode = ProcessInfo.processInfo.environment["MR_AUDIO_PROBE"] else { return }
@@ -345,10 +383,11 @@ struct AudioBackpressureTests {
             print("AUDIO_TRACK name=\(track.url.lastPathComponent) seconds=\(length)")
         }
         let directory = folder.appendingPathComponent(RecordingJournal.directoryName)
-        for (name, channels) in RecordingJournal.names where inputs.contains(channels == 1) {
+        for (name, isMicrophone) in RecordingJournal.names where inputs.contains(isMicrophone) {
             let pcm = directory.appendingPathComponent(name + ".pcm")
             let bytes = try pcm.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            #expect(bytes == count * (20 + 480 * channels * 2))
+            // 480프레임 입력마다 24kHz 모노 240프레임과 마지막 필터 지연분 레코드 하나.
+            #expect(bytes == (count + 1) * RecordingJournal.headerSize + count * 240 * 2)
         }
         let mix = folder.appendingPathComponent("전체.m4a")
         if result.tracks.count == 1 { try fm.copyItem(at: result.tracks[0].url, to: mix) }
@@ -401,10 +440,11 @@ extension AudioCaptureTests {
         let result = await sink.finish()
         #expect(result.errors.isEmpty)
         #expect(result.tracks.count == 2)
-        for (name, channels) in RecordingJournal.names {
+        for (name, _) in RecordingJournal.names {
             let journal = folder.appendingPathComponent(RecordingJournal.directoryName).appendingPathComponent(name + ".pcm")
             let journalBytes = try journal.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            #expect(journalBytes == 4 * 20 + 3 * channels * 12_000 * 2)
+            // 0.75초가 한 구간으로 이어진다. 입력 4개와 마지막 필터 지연분 레코드, 24kHz 모노 18,000프레임.
+            #expect(journalBytes == 5 * RecordingJournal.headerSize + 18_000 * 2)
             let output = folder.appendingPathComponent(name + ".m4a")
             #expect(abs(try await RecordingStore.duration(output) - 0.75) < 0.05)
         }

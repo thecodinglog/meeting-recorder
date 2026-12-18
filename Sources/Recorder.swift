@@ -12,6 +12,13 @@ final class RecordingMeter: ObservableObject {
     @Published fileprivate(set) var elapsedText = "00:00"
     @Published fileprivate(set) var systemLevel: Float = 0
     @Published fileprivate(set) var micLevel: Float = 0
+    /// 지금 화면에 보이며 값을 관찰하는 뷰 수. 0이면 Recorder가 갱신 주기를 1초로 늦춘다.
+    private(set) var liveViewers = 0 {
+        didSet { if liveViewers != oldValue { onLiveViewersChange?() } }
+    }
+    fileprivate var onLiveViewersChange: (() -> Void)?
+    func addLiveViewer() { liveViewers += 1 }
+    func removeLiveViewer() { liveViewers = max(0, liveViewers - 1) }
 }
 
 /// 메뉴바 아이콘에 그릴 값. 아이콘은 한 번 바꿀 때마다 화면·Space마다 다시 그려져 비싸므로
@@ -135,6 +142,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
     private var destination: RecordingDestination?
     private static let protectedNotice = "이 Mac에 녹음 중입니다. 종료 후 선택한 저장 위치로 옮깁니다."
     private var timer: Timer?
+    private var timerIsFast = false
     private var startedAt: Double?
     @Published private var pausedAt: Double?
     var isPaused: Bool { pausedAt != nil }
@@ -184,6 +192,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             resources?.onChange = { [weak self] in self?.updateResourceHolds() }
             updateResourceHolds()
         }
+        meter.onLiveViewersChange = { [weak self] in self?.updateMeterTimerRate() }
         transcriptionQueue.canReadFolder = { [weak self] folder in self?.canProcess(folder) == true }
         transcriptionQueue.onFinish = { [weak self] item in
             guard let self else { return }
@@ -497,6 +506,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             pausedAt = now.seconds
             timer?.invalidate()
             timer = nil
+            timerIsFast = false
             meter.micLevel = 0
             meter.systemLevel = 0
             rawMicLevel = 0
@@ -762,14 +772,32 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         else { floatingPanel.hide() }
     }
 
+    /// 실시간 미터가 보일 때만 0.2초마다, 아니면 경과 시간의 초가 바뀐 직후에 1초마다 깨어난다.
     private func startMeterTimer() {
-        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+        timer?.invalidate()
+        let fast = meter.liveViewers > 0
+        let timer = Timer(fire: fast ? Date(timeIntervalSinceNow: 0.2) : nextSecondDate(),
+                          interval: fast ? 0.2 : 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
-        // 막대 갱신은 정확히 0.2초일 필요가 없다. 시스템이 다른 깨어남과 묶어 처리하게 둔다.
-        timer.tolerance = 0.05
+        // 정확한 시각일 필요는 없다. 시스템이 다른 깨어남과 묶어 처리하게 둔다.
+        // 느린 주기도 초 경계 뒤에서만 늦어지므로 표시가 초를 건너뛰지 않는다.
+        timer.tolerance = fast ? 0.05 : 0.1
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        timerIsFast = fast
+    }
+
+    /// 패널이나 작은 창이 열리고 닫힐 때 주기를 바꾼다. 일시정지 중이면 타이머가 없으므로 그대로 둔다.
+    private func updateMeterTimerRate() {
+        guard timer != nil, (meter.liveViewers > 0) != timerIsFast else { return }
+        startMeterTimer()
+    }
+
+    /// 다음 초 경계 바로 뒤. 1초 타이머가 시계와 어긋나도 매번 여기에 다시 맞춘다.
+    private func nextSecondDate() -> Date {
+        let fraction = (elapsed ?? 0).truncatingRemainder(dividingBy: 1)
+        return Date(timeIntervalSinceNow: 1 - fraction + 0.02)
     }
 
     private func endRecordingState() {
@@ -783,6 +811,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
         systemMuted = false
         timer?.invalidate()
         timer = nil
+        timerIsFast = false
         startedAt = nil
         pausedAt = nil
         stopAfterStart = false
@@ -839,6 +868,7 @@ final class Recorder: ObservableObject, MeetingRecordingControl {
             iconSystemPeak = 0
             iconMicPeak = 0
         }
+        if !timerIsFast { timer?.fireDate = nextSecondDate() }
     }
 
     private func fail(_ text: String, permission: Bool = false) {

@@ -62,9 +62,10 @@ struct RecordingAlertState {
         return announced.insert(kind).inserted
     }
 
-    /// PCM 원본, 트랙과 합본, 버퍼 헤더를 합산하고 저장 마무리용으로 256 MiB를 남긴다.
+    /// PCM 원본(입력마다 24kHz 모노 16bit, 약 48KB/초), 트랙과 합본(각 6KB/초), 버퍼 헤더를 합산하고
+    /// 저장 마무리용으로 256 MiB를 남긴다.
     static func remainingMinutes(bytes: Int64, withMicrophone: Bool) -> Int {
-        let perSecond: Int64 = withMicrophone ? 340_000 : 230_000
+        let perSecond: Int64 = withMicrophone ? 140_000 : 75_000
         let available = max(0, bytes) - 256 * 1_024 * 1_024
         return Int(max(0, available) / (perSecond * 60))
     }

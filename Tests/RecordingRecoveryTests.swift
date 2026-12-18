@@ -33,6 +33,32 @@ private struct RecoveryFixture {
         }
         // finish/complete를 호출하지 않고 소유자를 놓는다. M4A는 아직 존재하지 않는다.
     }
+    /// 이전 버전(MCR1)의 48kHz 원본. 시스템은 2채널 interleaved로 저장했다.
+    func writeLegacy(name: String, channels: Int, times: [Double], frames: Int = 4_800) throws {
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true)
+        var data = Data()
+        func append<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        for time in times {
+            append(UInt32(0x3152434D))
+            append(UInt32(channels))
+            append(UInt32(frames))
+            append(time.bitPattern)
+            for _ in 0..<frames {
+                for channel in 0..<channels { append(Int16(channel == 0 ? 9_830 : -6_554)) }
+            }
+        }
+        try data.write(to: journal.appendingPathComponent(name + ".pcm"))
+    }
+}
+
+/// 레코드 헤더의 프레임 수로 n번째 레코드까지의 바이트 수를 구한다.
+private func recordEnd(_ data: Data, records: Int) -> Int {
+    var offset = 0
+    for _ in 0..<records {
+        let frames = data.subdata(in: offset + 8..<offset + 12).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        offset += RecordingJournal.headerSize + Int(frames) * 2
+    }
+    return offset
 }
 
 struct RecordingRecoveryTests {
@@ -102,18 +128,23 @@ struct RecordingRecoveryTests {
         }
         let source = fixture.journal.appendingPathComponent("시스템.pcm")
         let data = try Data(contentsOf: source)
-        let recordSize = data.count / 2
-        for tail in [0, 1, 19, 20, recordSize - 1] {
-            try data.prefix(recordSize + tail).write(to: source)
+        let first = recordEnd(data, records: 1)
+        #expect(recordEnd(data, records: 2) == data.count)
+        // 필터 지연분을 뺀 첫 레코드만 남는다.
+        let frames = (first - RecordingJournal.headerSize) / 2
+        #expect(frames == 2_385)
+        for tail in [0, 1, 3, 4, 27, 28, data.count - first - 1] {
+            try data.prefix(first + tail).write(to: source)
             let output = fixture.root.appendingPathComponent("truncated-\(tail).caf")
-            let start = try RecordingRecovery.decode(source: source, to: output, channels: 2)
+            let start = try RecordingRecovery.decode(source: source, to: output)
             #expect(start?.seconds == 100)
             let file = try AVAudioFile(forReading: output)
-            #expect(file.length == 4_800)
+            #expect(file.fileFormat.sampleRate == 24_000 && file.fileFormat.channelCount == 1)
+            #expect(file.length == AVAudioFramePosition(frames))
             let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_800)!
             try file.read(into: pcm)
-            #expect(abs(pcm.floatChannelData![0][0] - 0.3) < 0.001)
-            #expect(abs(pcm.floatChannelData![1][0] + 0.2) < 0.001)
+            // 좌 0.3, 우 -0.2를 모노로 합친 값. 시작 부분은 필터가 0에서 올라온다.
+            #expect(abs(pcm.floatChannelData![0][100] - 0.05) < 0.001)
         }
     }
 
@@ -151,16 +182,100 @@ struct RecordingRecoveryTests {
             let writer = try RecordingJournal(folder: fixture.folder)
             try writer.append(fixture.sample(), microphone: false)
             try writer.append(fixture.sample(time: 100.2), microphone: false)
+            try writer.finish()
         }
         let output = fixture.root.appendingPathComponent("gap.caf")
         _ = try RecordingRecovery.decode(source: fixture.journal.appendingPathComponent("시스템.pcm"),
-                                         to: output, channels: 2)
+                                         to: output, expectedFrames: 9_600)
         let file = try AVAudioFile(forReading: output)
-        #expect(file.length == 14_400)
-        file.framePosition = 4_800
-        let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_800)!
+        #expect(file.length == 7_200)
+        file.framePosition = 2_400
+        let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 2_400)!
         try file.read(into: pcm)
-        #expect((0..<4_800).allSatisfy { pcm.floatChannelData![0][$0] == 0 })
+        #expect(pcm.frameLength == 2_400)
+        #expect((0..<2_400).allSatisfy { pcm.floatChannelData![0][$0] == 0 })
+        try file.read(into: pcm)
+        #expect(abs(pcm.floatChannelData![0][100] - 0.05) < 0.001)
+    }
+
+    /// 버퍼 크기가 제각각이어도 필터 이력이 이어져 24kHz 신호가 끊기지 않고, 접힘 성분은 걸러진다.
+    @Test(arguments: [440.0, 15_000.0])
+    func journalDownsamplesContinuouslyAcrossBuffers(frequency: Double) throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        let sizes = [1_000, 777, 1, 2, 63, 1_234, 4_800, 333, 4_096]
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        var offset = 0
+        do {
+            let writer = try RecordingJournal(folder: fixture.folder)
+            for size in sizes {
+                let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(size))!
+                pcm.frameLength = AVAudioFrameCount(size)
+                for frame in 0..<size {
+                    let value = Float(0.3 * sin(2 * .pi * frequency * Double(offset + frame) / 48_000))
+                    pcm.floatChannelData![0][frame] = value
+                    pcm.floatChannelData![1][frame] = value
+                }
+                let time = CMTime(value: CMTimeValue(4_800_000 + offset), timescale: 48_000)
+                try writer.append(AudioSamples.copy(pcm.audioBufferList, format: format, frames: size, time: time),
+                                  microphone: false)
+                offset += size
+            }
+            try writer.finish()
+        }
+        let source = fixture.journal.appendingPathComponent("시스템.pcm")
+        let output = fixture.root.appendingPathComponent("continuous.caf")
+        #expect(throws: RecordingError.self) {
+            try RecordingRecovery.decode(source: source, to: output, expectedFrames: Int64(offset - 1))
+        }
+        let start = try RecordingRecovery.decode(source: source, to: output, expectedFrames: Int64(offset))
+        #expect(start?.seconds == 100)
+        let file = try AVAudioFile(forReading: output)
+        #expect(file.length == AVAudioFramePosition((offset + 1) / 2))
+        let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+        try file.read(into: pcm)
+        // 필터가 0에서 시작하고 끝나는 양 끝 32프레임을 뺀 구간을 비교한다.
+        var error: Float = 0
+        for index in 32..<Int(pcm.frameLength) - 32 {
+            let expected = frequency < 12_000 ? Float(0.3 * sin(2 * .pi * frequency * Double(index) / 24_000)) : 0
+            error = max(error, abs(pcm.floatChannelData![0][index] - expected))
+        }
+        #expect(error < 0.002)
+    }
+
+    /// 이전 버전이 남긴 MCR1 원본도 계속 복구한다.
+    @Test func legacyStereoJournalStillRecovers() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.clean() }
+        try fixture.writeLegacy(name: "시스템", channels: 2, times: (0..<10).map { 100 + Double($0) * 0.1 })
+        try fixture.writeLegacy(name: "마이크", channels: 1, times: (0..<10).map { 100.25 + Double($0) * 0.1 })
+        let output = fixture.root.appendingPathComponent("legacy.caf")
+        let start = try RecordingRecovery.decode(source: fixture.journal.appendingPathComponent("시스템.pcm"),
+                                                 to: output, expectedFrames: 48_000)
+        #expect(start?.seconds == 100)
+        do {
+            let file = try AVAudioFile(forReading: output)
+            #expect(file.fileFormat.sampleRate == 48_000 && file.fileFormat.channelCount == 2)
+            #expect(file.length == 48_000)
+            let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 10)!
+            try file.read(into: pcm)
+            #expect(abs(pcm.floatChannelData![0][0] - 0.3) < 0.001)
+            #expect(abs(pcm.floatChannelData![1][0] + 0.2) < 0.001)
+        }
+        let result = await RecordingRecovery.recover(in: [fixture.root])
+        #expect(result.errors.isEmpty)
+        #expect(result.folders.count == 1)
+        #expect(!RecordingRecovery.isPending(in: fixture.folder))
+        for name in ["시스템", "마이크", "전체"] {
+            let file = try AVAudioFile(forReading: fixture.folder.appendingPathComponent(name + ".m4a"))
+            #expect(file.fileFormat.sampleRate == 24_000)
+            #expect(file.length >= 23_500)
+        }
+        let offsets = try JSONDecoder().decode([String: Double].self,
+            from: Data(contentsOf: fixture.folder.appendingPathComponent(".tracks.json")))
+        #expect(abs(offsets["마이크.m4a"]! - 0.25) < 0.001)
+        let duration = try await RecordingStore.duration(fixture.folder.appendingPathComponent("전체.m4a"))
+        #expect(duration >= 1.24 && duration < 1.4)
     }
 
     @Test func normalSaveRemovesJournalOnlyAfterMixedFileExists() async throws {
@@ -221,7 +336,8 @@ extension RecordingRecoveryTests {
         #expect(shelf.warnings.isEmpty)
         let entry = try #require(shelf.entries.first)
         #expect(entry.recording == nil)
-        #expect(entry.bytes == 10 * (4_800 * 6 + 40))
+        // 입력마다 24kHz 모노 레코드 10개. 끝의 필터 지연분 15프레임은 finish 전이라 아직 없다.
+        #expect(entry.bytes == 2 * (10 * RecordingJournal.headerSize + (24_000 - 15) * 2))
         await #expect(throws: RecordingError.self) {
             try await shelf.perform(entry, to: nil, roots: [])
         }
