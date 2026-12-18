@@ -93,6 +93,8 @@ final class RecordingLibrary: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var cleanupTimer: Timer?
     private var selectionGeneration = UUID()
+    /// 고르기만 하고 아직 오디오를 읽지 않은 선택.
+    private var pendingLoad: (item: SavedRecording, generation: UUID)?
     private var refreshGeneration = UUID()
     private var waveformTask: Task<Void, Never>?
     private var waveformRequested = false
@@ -233,7 +235,15 @@ final class RecordingLibrary: ObservableObject {
     }
 
     func select(_ item: SavedRecording) async {
-        guard !isBusy else { return }
+        guard beginSelection(item) else { return }
+        await loadSelection()
+    }
+
+    /// 제목·캡처처럼 바로 알 수 있는 정보만 즉시 바꾼다. 선택과 같은 프레임에 새 녹음을 그려
+    /// 오른쪽 화면이 빈 안내를 거치며 깜박이지 않게 한다. 오디오와 길이는 loadSelection에서 읽는다.
+    @discardableResult
+    func beginSelection(_ item: SavedRecording) -> Bool {
+        guard !isBusy else { return false }
         unload()
         let generation = UUID()
         selectionGeneration = generation
@@ -242,6 +252,15 @@ final class RecordingLibrary: ObservableObject {
         captures = (try? MeetingCaptures.read(in: item.folder)) ?? []
         isLoading = true
         message = nil
+        pendingLoad = (item, generation)
+        return true
+    }
+
+    /// beginSelection으로 고른 녹음의 오디오를 읽는다. 읽을 선택이 없으면 아무것도 하지 않는다.
+    func loadSelection() async {
+        guard let pending = pendingLoad else { return }
+        pendingLoad = nil
+        let item = pending.item, generation = pending.generation
         do {
             let metadata = try await RecordingStore.playbackMetadata(for: item)
             guard generation == selectionGeneration else { return }
@@ -711,6 +730,7 @@ final class RecordingLibrary: ObservableObject {
         pause()
         history.close()
         selectionGeneration = UUID()
+        pendingLoad = nil
         waveformTask?.cancel()
         waveformTask = nil
         waveform = []

@@ -86,6 +86,15 @@ struct RecordingsView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var selection: Set<URL>
     @State private var query = ""
+    @State private var contentOpacity = 1.0
+
+    /// 선택이 바뀐 프레임은 살짝 흐리게 그리고 곧바로 원래대로 되돌려, 바뀐 내용이 툭 바뀌지 않고 부드럽게 나타나게 한다.
+    private func softenTransition() {
+        var instant = Transaction()
+        instant.disablesAnimations = true
+        withTransaction(instant) { contentOpacity = 0.5 }
+        DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.18)) { contentOpacity = 1 } }
+    }
 
     init(library: RecordingLibrary, recorder: Recorder, initialEditing: Bool = false) {
         self.library = library
@@ -144,6 +153,7 @@ struct RecordingsView: View {
                         Text(message).font(.callout).foregroundStyle(.secondary)
                     }
                 }
+                .opacity(contentOpacity)
                 .padding(24)
                 .frame(maxWidth: 760, alignment: .leading)
                 .frame(maxWidth: .infinity)
@@ -184,9 +194,17 @@ struct RecordingsView: View {
                 library.hideWaveform()
                 return
             }
-            if item.id != library.selected?.id { await library.select(item) }
+            if item.id != library.selected?.id { library.beginSelection(item) }
+            await library.loadSelection()
             guard !Task.isCancelled else { return }
             library.requestWaveform()
+        }
+        .onChange(of: selection) { _, ids in
+            softenTransition()
+            // 작업이 시작되기 전 한 프레임 동안 빈 안내가 그려지지 않도록, 고른 녹음을 바로 화면에 올린다.
+            guard ids.count == 1, let id = ids.first, id != library.selected?.id,
+                  let item = library.items.first(where: { $0.id == id }) else { return }
+            library.beginSelection(item)
         }
         .onChange(of: library.selected) { old, updated in
             guard old?.id != updated?.id else { return }

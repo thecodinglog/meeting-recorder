@@ -13,7 +13,7 @@ struct RecordingEditor: View {
             HStack {
                 SectionTitle(editing ? "편집 모드" : "재생 모드", systemImage: editing ? "scissors" : "waveform")
                 Spacer()
-                if library.isBusy || library.isLoading { ProgressView().controlSize(.small) }
+                DelayedIndicator(active: library.isBusy || library.isLoading) { ProgressView().controlSize(.small) }
                 if !editing {
                     if library.canCreateCompactAudio {
                         Button("용량 줄이기", systemImage: "arrow.down.right.and.arrow.up.left") {
@@ -59,6 +59,8 @@ struct RecordingEditor: View {
                 Spacer()
                 Text(RecordingLibrary.time(library.duration))
                     .font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
+                    .opacity(library.duration > 0 ? 1 : 0)
+                    .animation(.easeOut(duration: 0.2), value: library.duration > 0)
             }
             .disabled(library.isBusy || library.duration <= 0)
 
@@ -196,10 +198,11 @@ struct RecordingTimeline: View {
         VStack(spacing: 10) {
             ZStack(alignment: .topTrailing) {
                 timeline
-                if library.isLoadingWaveform {
+                DelayedIndicator(active: library.isLoadingWaveform) {
                     HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("파형 불러오는 중") }
-                        .font(.caption).foregroundStyle(.secondary).padding(10).allowsHitTesting(false)
+                        .font(.caption).foregroundStyle(.secondary).padding(10)
                 }
+                .allowsHitTesting(false)
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             HStack {
@@ -209,6 +212,8 @@ struct RecordingTimeline: View {
                         .font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary)
                 }
             }.padding(.horizontal, 14)
+                .opacity(library.duration > 0 ? 1 : 0)
+                .animation(.easeOut(duration: 0.2), value: library.duration > 0)
             if editing {
                 if viewport.zoomed { overview }
                 zoomControls
@@ -228,7 +233,7 @@ struct RecordingTimeline: View {
         let startX = x(library.trimStart), endX = x(library.trimEnd)
         let height = Self.height
         return ZStack(alignment: .topLeading) {
-            Canvas { context, size in draw(in: &context, size: size, startX: startX, endX: endX) }
+            Canvas { context, size in drawBackground(in: &context, size: size, startX: startX, endX: endX) }
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                     if !seeking { library.scrubbingChanged(true); seeking = true }
@@ -242,6 +247,12 @@ struct RecordingTimeline: View {
                     self.viewport.setZoom((pinchBase ?? 1) * value.magnification, anchor: anchor, duration: duration)
                 }.onEnded { _ in pinchBase = nil })
                 .accessibilityLabel(editing ? "편집 구간 안의 재생 위치" : "녹음 파형과 재생 위치")
+            // 녹음을 바꾸면 막대가 비었다가 분석이 끝나면 채워진다. 바탕은 그대로 두고 막대만 서서히 나타나게 한다.
+            Canvas { context, size in drawBars(in: &context, size: size, startX: startX, endX: endX) }
+                .opacity(library.waveform.isEmpty ? 0 : 1)
+                .animation(.easeOut(duration: 0.25), value: library.waveform.isEmpty)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
 
             PlaybackPositionView(clock: library.clock) { position in
                 let cursor = x(position)
@@ -284,8 +295,8 @@ struct RecordingTimeline: View {
         .clipped()
     }
 
-    /// 막대는 선택 안과 밖 두 경로로 모아 한 번씩만 그린다.
-    private func draw(in context: inout GraphicsContext, size: CGSize, startX: CGFloat, endX: CGFloat) {
+    /// 파형 바탕과 편집 구간 칠하기. 녹음을 바꿔도 그대로 남는다.
+    private func drawBackground(in context: inout GraphicsContext, size: CGSize, startX: CGFloat, endX: CGFloat) {
         context.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 6),
                      with: .color(Color.primary.opacity(0.035)))
         let left = max(0, startX), right = min(size.width, endX)
@@ -293,6 +304,11 @@ struct RecordingTimeline: View {
             context.fill(Path(CGRect(x: left, y: 0, width: right - left, height: size.height)),
                          with: .color(.yellow.opacity(0.2)))
         }
+    }
+
+    /// 막대는 선택 안과 밖 두 경로로 모아 한 번씩만 그린다.
+    private func drawBars(in context: inout GraphicsContext, size: CGSize, startX: CGFloat, endX: CGFloat) {
+        let left = max(0, startX), right = min(size.width, endX)
         let usable = max(1, size.width - 28)
         let count = max(1, Int(usable / 3))
         let span = viewport.span(duration)
@@ -477,5 +493,25 @@ struct RecordingTimeline: View {
             let value = TrimTimelineMath.end(rounded, start: library.trimStart, duration: library.duration)
             if value != library.trimEnd { library.trimEnd = value }
         }
+    }
+}
+
+/// 금방 끝나는 로딩에 표시가 번쩍이지 않도록, 일정 시간 넘게 이어질 때만 보여 준다.
+/// 자리는 늘 잡아 두어 표시가 나타나고 사라져도 주변이 움직이지 않는다.
+struct DelayedIndicator<Content: View>: View {
+    let active: Bool
+    var delay: Duration = .milliseconds(300)
+    @ViewBuilder var content: Content
+    @State private var shown = false
+
+    var body: some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .accessibilityHidden(!shown)
+            .task(id: active) {
+                guard active else { shown = false; return }
+                try? await Task.sleep(for: delay)
+                if !Task.isCancelled { withAnimation(.easeOut(duration: 0.15)) { shown = true } }
+            }
     }
 }
