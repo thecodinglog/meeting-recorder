@@ -60,7 +60,8 @@ enum HelpSnapshot {
                 .padding(60).frame(width: 1_280, height: 720, alignment: .topLeading)
                 .background(Color.white).foregroundStyle(Color(red: 0.1, green: 0.2, blue: 0.4))
                 guard let image = ImageRenderer(content: slide).cgImage, let picture = try? MeetingCaptureImage.optimize(image) else { continue }
-                _ = try? MeetingCaptures.add(picture, time: [12, 24.8, 47][index], date: Date().addingTimeInterval(Double(index * 20)), in: demoFolder)
+                _ = try? MeetingCaptures.add(picture, time: [12, 24.8, 47][index], date: Date().addingTimeInterval(Double(index * 20)),
+                                             auto: index > 0, in: demoFolder)
             }
             let unfinished = demo.appendingPathComponent("복구 대기 중인 회의", isDirectory: true)
                 .appendingPathComponent(RecordingJournal.directoryName, isDirectory: true)
@@ -95,6 +96,13 @@ enum HelpSnapshot {
             recording.watcher.previewActiveApp("Microsoft Teams")
             recording.windowCapture.previewState(target: "주간 회의 | Microsoft Teams", count: 3)
             pages.append(("floating", AnyView(RecordingFloatingView(recorder: recording, capture: recording.windowCapture).padding(20)), CGSize(width: 292, height: 190)))
+            let expanded = Recorder()
+            expanded.previewRecordingState()
+            expanded.windowCapture.previewState(target: "주간 회의 | Microsoft Teams", count: 3,
+                                                captures: (try? MeetingCaptures.read(in: demoFolder)) ?? [], folder: demoFolder)
+            pages.append(("floating-expanded", AnyView(RecordingFloatingView(recorder: expanded, capture: expanded.windowCapture,
+                                                                              previewExpanded: true).padding(20)),
+                          CGSize(width: 292, height: 340)))
             let empty = Recorder(baseFolder: demo.appendingPathComponent("빈 폴더", isDirectory: true))
             pages.append(("recovery-empty", AnyView(RecordingRecoveryView(recorder: empty, library: empty.library)), CGSize(width: 650, height: 480)))
             pages.append(("panel-recording", AnyView(snapshotPanel(recording)), CGSize(width: 340, height: 860)))
@@ -398,6 +406,7 @@ enum HelpContent {
             .heading("화면 캡처와 작은 창"),
             .bullets([
                 "녹음 중 **창 선택…**으로 회의 창을 고른 뒤 **화면 캡처**나 \(MeetingWindowCapture.shortcutLabel)를 누르면 그 창만 이미지로 저장합니다. 창을 고르지 않고 누르면 선택기가 열리고, 고르는 즉시 캡처합니다.",
+                "설정에서 **슬라이드가 바뀌면 자동 캡처**를 켜면 회의 창을 1초에 한 번 낮은 해상도로 살펴, 화면이 멈추고 글자나 그림이 충분히 달라졌을 때만 저장합니다. 참가자 영상처럼 계속 바뀌는 부분과 참가자만 보이는 화면은 건너뛰고, 항목이 하나씩 나타나는 슬라이드는 마지막 상태만 남깁니다. 판단은 macOS에 들어 있는 Vision으로 이 Mac 안에서 합니다.",
                 "파일 이름은 **캡처 2026-12-17 14.32.05.png**처럼 캡처한 시각입니다. 녹음 폴더에 저장하며 녹음마다 \(MeetingCaptures.limit)장까지 보관합니다.",
                 "글자가 읽히도록 긴 변을 \(MeetingCaptureImage.maxEdge)픽셀 이내로 줄입니다. 슬라이드처럼 글자가 많은 화면은 PNG, 사진이나 영상이 많은 화면은 JPEG로 저장합니다.",
                 "녹음 목록의 파형에서 카메라 표시를 누르거나 **화면 캡처** 목록에서 이미지를 누르면 캡처한 시점으로 이동하고 크게 보여 줍니다.",

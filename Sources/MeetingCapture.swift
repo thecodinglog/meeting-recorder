@@ -4,6 +4,10 @@ import CryptoKit
 import ImageIO
 @preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
+import os
+
+/// 자동 캡처의 감시와 판단 기록. log stream --predicate 'category == "slides"'로 실시간 확인한다.
+let slideLog = Logger(subsystem: "local.cothe.MeetingRecorder", category: "slides")
 
 /// 파일 이름에는 캡처한 시각을, 명세에는 녹음 재생 위치를 남긴다. 자르기로 재생 위치가 바뀌어도 파일 이름은 유지한다.
 struct MeetingCapture: Identifiable, Codable, Equatable, Sendable {
@@ -11,6 +15,8 @@ struct MeetingCapture: Identifiable, Codable, Equatable, Sendable {
     var time: Double
     let file: String
     let capturedAt: Date
+    /// 슬라이드 변화를 보고 자동으로 저장한 캡처. 직접 누른 캡처와 예전 캡처는 nil이다.
+    var auto: Bool? = nil
 }
 
 enum MeetingCaptures {
@@ -44,9 +50,40 @@ enum MeetingCaptures {
             .write(to: folder.appendingPathComponent(fileName), options: .atomic)
     }
 
-    static func add(_ image: MeetingCaptureImage, time: Double, date: Date, in folder: URL) throws -> MeetingCapture {
+    static func add(_ image: MeetingCaptureImage, time: Double, date: Date, auto: Bool = false, in folder: URL) throws -> MeetingCapture {
         let items = try read(in: folder)
         guard items.count < limit else { throw RecordingError.invalid("캡처는 녹음마다 \(limit)장까지 저장할 수 있습니다.") }
+        let item = MeetingCapture(time: max(0, time), file: "\(availableName(date, in: folder)).\(image.fileExtension)",
+                                  capturedAt: date, auto: auto ? true : nil)
+        let url = folder.appendingPathComponent(item.file)
+        try image.data.write(to: url, options: .withoutOverwriting)
+        do { try save(items + [item], in: folder) }
+        catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+        return item
+    }
+
+    /// 항목이 하나씩 나타나는 슬라이드는 마지막 상태만 남긴다. 재생 위치는 슬라이드가 처음 나온 시점을 유지한다.
+    static func replace(_ id: UUID, with image: MeetingCaptureImage, date: Date, in folder: URL) throws -> MeetingCapture {
+        let items = try read(in: folder)
+        guard let old = items.first(where: { $0.id == id }) else { throw RecordingError.invalid("바꿀 캡처를 찾지 못했습니다.") }
+        let item = MeetingCapture(time: old.time, file: "\(availableName(date, in: folder)).\(image.fileExtension)",
+                                  capturedAt: date, auto: true)
+        let url = folder.appendingPathComponent(item.file)
+        try image.data.write(to: url, options: .withoutOverwriting)
+        do { try save(items.filter { $0.id != id } + [item], in: folder) }
+        catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+        // 목록에서 빠진 이전 파일은 앱이 몇 초 전에 만든 중간 상태라 바로 지운다.
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent(old.file))
+        return item
+    }
+
+    private static func availableName(_ date: Date, in folder: URL) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
@@ -59,15 +96,7 @@ enum MeetingCaptures {
             number += 1
             name = "\(base)-\(number)"
         }
-        let item = MeetingCapture(time: max(0, time), file: "\(name).\(image.fileExtension)", capturedAt: date)
-        let url = folder.appendingPathComponent(item.file)
-        try image.data.write(to: url, options: .withoutOverwriting)
-        do { try save(items + [item], in: folder) }
-        catch {
-            try? FileManager.default.removeItem(at: url)
-            throw error
-        }
-        return item
+        return name
     }
 
     /// 편집본에서만 호출한다. 남긴 구간 밖의 이미지는 편집 전 ZIP 백업에 남는다.
@@ -213,17 +242,30 @@ struct MeetingWindowCandidate: Equatable {
     }
 }
 
-/// 녹음 중 선택한 창을 사용자가 누를 때만 한 장씩 캡처한다. 화면을 계속 읽지 않는다.
+/// 녹음 중 선택한 창을 사용자가 누를 때 한 장씩 캡처한다.
+/// 슬라이드 자동 캡처를 켜면 회의 창을 낮은 해상도로 지켜보다가 내용이 바뀐 화면만 저장한다.
 @MainActor
 final class MeetingWindowCapture: NSObject, ObservableObject {
     nonisolated static let shortcutLabel = "⌃⌥⌘C"
     nonisolated static let autoDetectKey = "capture.autoDetect"
+    nonisolated static let smartKey = "capture.smart"
+    /// 자동 캡처가 상한을 다 쓰지 않게 직접 누를 몫을 남긴다.
+    static let manualReserve = 20
+    /// 이 시간 안의 직전 자동 캡처만 항목이 늘어난 화면으로 바꾼다.
+    static let replaceWindow = 180.0
     @Published private(set) var target: String?
     @Published private(set) var message: String?
     @Published private(set) var count = 0
     @Published private(set) var isCapturing = false
     @Published private(set) var isRecording = false
     @Published private(set) var shortcutAvailable = false
+    @Published private(set) var watching = false
+    /// 이번 녹음에서 저장한 캡처. 작은 창의 캡처 목록에 보여 준다.
+    @Published private(set) var captures: [MeetingCapture] = []
+    /// 가장 최근에 저장한 캡처. 바뀌면 작은 창이 크게 보여 준 뒤 목록으로 옮긴다.
+    @Published private(set) var latest: UUID?
+    private var previewFolder: URL?
+    var captureFolder: URL? { folder ?? previewFolder }
     var activeApp: (() -> String?)?
     private var filter: SCContentFilter?
     private var captureAfterPicking = false
@@ -232,6 +274,13 @@ final class MeetingWindowCapture: NSObject, ObservableObject {
     private var recordingTime: (() -> TimeInterval?)?
     private var key: EventHotKeyRef?
     private var handler: EventHandlerRef?
+    private var watcher: SlideWatcher?
+    private var watchedFilter: SCContentFilter?
+    private var watchTask: Task<Void, Never>?
+    private var watchRetryAfter = 0.0
+    /// 마지막으로 자동 저장한 화면의 내용. 다음 화면과 비교한다.
+    private var baseline: SlideVision.Result?
+    private var lastAuto: (id: UUID, at: Double)?
 
     static var canDetect: Bool { UserDefaults.standard.bool(forKey: autoDetectKey) && CGPreflightScreenCaptureAccess() }
 
@@ -241,9 +290,11 @@ final class MeetingWindowCapture: NSObject, ObservableObject {
         self.recordingTime = recordingTime
         isRecording = true
         if useShortcut { registerShortcut() }
+        if UserDefaults.standard.bool(forKey: Self.smartKey), !LaunchMode.isCheck { startWatching() }
     }
 
     func end() {
+        stopWatching()
         if let key { UnregisterEventHotKey(key) }
         if let handler { RemoveEventHandler(handler) }
         key = nil
@@ -260,6 +311,8 @@ final class MeetingWindowCapture: NSObject, ObservableObject {
         target = nil
         message = nil
         count = 0
+        captures = []
+        latest = nil
         captureAfterPicking = false
         isCapturing = false
         isRecording = false
@@ -271,14 +324,29 @@ final class MeetingWindowCapture: NSObject, ObservableObject {
     }
 
     /// 점검용(--snapshot): 실제 캡처 없이 선택된 상태만 보여 준다.
-    func previewState(target: String, count: Int) {
+    func previewState(target: String, count: Int, captures: [MeetingCapture] = [], folder: URL? = nil) {
         guard LaunchMode.isCheck else { return }
         isRecording = true
         self.target = target
         self.count = count
+        self.captures = captures
+        previewFolder = folder
+    }
+
+    /// 찍은 순서대로 쌓는다. 항목이 늘어 바꾼 캡처는 원래 자리를 지킨다.
+    private func saved(_ item: MeetingCapture, replacing old: UUID? = nil) {
+        if let index = captures.firstIndex(where: { $0.id == old }) { captures[index] = item }
+        else { captures.append(item) }
+        latest = item.id
     }
 
     func chooseWindow() { presentPicker(thenCapture: false) }
+
+    /// 설정을 바꾸면 녹음 중에도 바로 반영한다.
+    func smartChanged() {
+        guard isRecording, !LaunchMode.isCheck else { return }
+        if UserDefaults.standard.bool(forKey: Self.smartKey) { startWatching() } else { stopWatching() }
+    }
     func clearMessage() { message = nil }
 
     private func presentPicker(thenCapture: Bool) {
@@ -326,6 +394,9 @@ final class MeetingWindowCapture: NSObject, ObservableObject {
                 guard self.folder == folder else { return }
                 let item = try MeetingCaptures.add(optimized, time: time, date: date, in: folder)
                 count += 1
+                saved(item)
+                // 직접 찍은 캡처 앞의 자동 캡처는 바꾸지 않는다.
+                lastAuto = nil
                 message = "\(RecordingLibrary.time(item.time)) 화면을 캡처했습니다."
             } catch {
                 guard self.folder == folder else { return }
@@ -335,9 +406,12 @@ final class MeetingWindowCapture: NSObject, ObservableObject {
         }
     }
 
-    private static func screenshot(_ filter: SCContentFilter) async throws -> CGImage {
+    private static func screenshot(_ filter: SCContentFilter, maxEdge: Int? = nil) async throws -> CGImage {
         let configuration = SCStreamConfiguration()
-        let scale = CGFloat(filter.pointPixelScale)
+        var scale = CGFloat(filter.pointPixelScale)
+        if let maxEdge {
+            scale = min(scale, CGFloat(maxEdge) / max(1, max(filter.contentRect.width, filter.contentRect.height)))
+        }
         configuration.width = max(1, Int(filter.contentRect.width * scale))
         configuration.height = max(1, Int(filter.contentRect.height * scale))
         configuration.showsCursor = false
@@ -371,6 +445,150 @@ final class MeetingWindowCapture: NSObject, ObservableObject {
         if captureAfterPicking {
             captureAfterPicking = false
             capture()
+        }
+        // 지켜보던 창을 바꾸면 새 창으로 다시 시작한다.
+        if watchTask != nil {
+            watchRetryAfter = 0
+            Task { await detachWatcher(); await attachWatcher() }
+        }
+    }
+
+    // MARK: - 슬라이드 자동 캡처
+
+    private func startWatching() {
+        guard watchTask == nil else { return }
+        watchRetryAfter = 0
+        Task.detached(priority: .background) { SlideVision.warmUp() }
+        // 회의 창이 녹음보다 늦게 열릴 수 있어 찾을 때까지 몇 초마다 다시 확인한다.
+        watchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isRecording else { return }
+                if self.watcher == nil { await self.attachWatcher() }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private func stopWatching() {
+        watchTask?.cancel()
+        watchTask = nil
+        baseline = nil
+        lastAuto = nil
+        Task { await detachWatcher() }
+    }
+
+    private func detachWatcher() async {
+        let old = watcher
+        watcher = nil
+        watchedFilter = nil
+        watching = false
+        await old?.stop()
+    }
+
+    private func attachWatcher() async {
+        guard let folder, watcher == nil, SlideWatcher.now() >= watchRetryAfter else { return }
+        let selected: SCContentFilter
+        if let filter { selected = filter }
+        else if Self.canDetect, let found = try? await detect() { selected = found }
+        else { return }
+        guard self.folder == folder, watcher == nil, watchTask != nil else { return }
+        let created = SlideWatcher(onCandidate: { [weak self] candidate in
+            Task { @MainActor in self?.judge(candidate) }
+        }, onStop: { [weak self] error in
+            Task { @MainActor in self?.watcherStopped(error) }
+        })
+        // 시작을 기다리는 동안 다른 호출이 겹치지 않게 먼저 자리를 잡는다.
+        watcher = created
+        do {
+            try await created.start(filter: selected)
+        } catch {
+            if watcher === created { watcher = nil }
+            watchRetryAfter = SlideWatcher.now() + 30
+            slideLog.error("감시 시작 실패: \(error.localizedDescription, privacy: .public)")
+            message = "자동 캡처 · 창을 지켜보지 못해 30초 뒤 다시 시도합니다."
+            return
+        }
+        guard self.folder == folder, watcher === created else {
+            await created.stop()
+            return
+        }
+        watchedFilter = selected
+        watching = true
+        let name = target ?? "선택한 창"
+        message = "자동 캡처 · \(name) 지켜보는 중"
+        slideLog.info("감시 시작: \(name, privacy: .public)")
+    }
+
+    private func watcherStopped(_ error: any Error) {
+        slideLog.info("감시 중단: \(error.localizedDescription, privacy: .public)")
+        if watching { message = "자동 캡처 · 창이 닫혀 다시 찾는 중" }
+        watcher = nil
+        watchedFilter = nil
+        watching = false
+        // 회의 창이 닫혔을 수 있다. 자동 인식한 창이면 다음 확인 때 다시 찾는다.
+        watchRetryAfter = SlideWatcher.now() + 10
+    }
+
+    private func judge(_ candidate: SlideWatcher.Candidate) {
+        guard let folder, let watcher, let filter = watchedFilter else { return }
+        guard let now = recordingTime?() else {
+            // 일시정지 중에는 판단하지 않고, 재개한 뒤 다시 판단한다.
+            watcher.finish(nil, captured: false)
+            return
+        }
+        let clock = RecordingLibrary.time(now)
+        Task {
+            var evaluated: SlideGrid? = candidate.grid
+            var captured = false
+            defer { watcher.finish(evaluated, captured: captured) }
+            do {
+                guard try MeetingCaptures.read(in: folder).count < MeetingCaptures.limit - Self.manualReserve else {
+                    evaluated = nil
+                    message = "자동 캡처 · 저장 한도에 가까워 멈췄습니다."
+                    return
+                }
+                let began = SlideWatcher.now()
+                let image = try await Self.screenshot(filter, maxEdge: MeetingCaptureImage.maxEdge)
+                let mask = candidate.mask
+                let result = try await Task.detached(priority: .utility) { try SlideVision.analyze(image, mask: mask) }.value
+                guard self.folder == folder, self.watcher === watcher else { return }
+                let canReplace = lastAuto.map { SlideWatcher.now() - $0.at <= Self.replaceWindow } ?? false
+                let verdict = SlideJudge.evaluate(previous: baseline?.content, current: result.content,
+                                                  distance: SlideVision.distance(baseline?.print, result.print), canReplace: canReplace)
+                let decision = verdict.decision
+                let content = result.content
+                let summary = "\(decision) · \(verdict.reason) \(verdict.detail) · 낱말 \(content.words.count) 얼굴 \(content.faces) "
+                    + "영상 \(Int(content.video * 100))% · \(Int((SlideWatcher.now() - began) * 1_000))ms"
+                slideLog.info("판단 \(clock, privacy: .public): \(summary, privacy: .public)")
+                guard decision != .skip else {
+                    message = "\(clock) 건너뜀 · \(verdict.reason)"
+                    return
+                }
+                let optimized = try await Task.detached(priority: .utility) { try MeetingCaptureImage.optimize(image) }.value
+                guard self.folder == folder, self.watcher === watcher else { return }
+                let date = Date()
+                let item: MeetingCapture
+                if decision == .replace, let last = lastAuto {
+                    item = try MeetingCaptures.replace(last.id, with: optimized, date: date, in: folder)
+                    saved(item, replacing: last.id)
+                    message = "\(clock) 자동 캡처 교체 · \(verdict.reason)"
+                } else {
+                    // 화면이 바뀐 시점으로 기록한다. 안정되기를 기다린 시간만큼 앞당긴다.
+                    let time = max(0, now - (SlideWatcher.now() - candidate.changedAt))
+                    item = try MeetingCaptures.add(optimized, time: time, date: date, auto: true, in: folder)
+                    count += 1
+                    saved(item)
+                    message = "\(clock) 자동 캡처 · \(verdict.reason)"
+                }
+                slideLog.info("저장: \(item.file, privacy: .public)")
+                baseline = result
+                lastAuto = (item.id, SlideWatcher.now())
+                captured = true
+            } catch {
+                guard self.folder == folder else { return }
+                slideLog.error("자동 캡처 실패: \(error.localizedDescription, privacy: .public)")
+                message = "\(clock) 자동 캡처 실패 · \(error.localizedDescription)"
+            }
         }
     }
 

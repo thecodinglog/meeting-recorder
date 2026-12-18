@@ -37,6 +37,7 @@ struct SettingsView: View {
     @AppStorage(MeetingWatcher.autoStopKey) private var autoStop = true
     @AppStorage(MeetingWatcher.phoneAutoRecordKey) private var phoneAutoRecord = true
     @AppStorage(MeetingWindowCapture.autoDetectKey) private var autoDetectWindow = false
+    @AppStorage(MeetingWindowCapture.smartKey) private var smartCapture = false
     @State private var loginOn = LoginItem.isOn
     @State private var loginText = LoginItem.statusText
 
@@ -90,6 +91,11 @@ struct SettingsView: View {
                         Button("권한 설정 열기") { recorder.openPrivacySettings() }
                     }
                 }
+                SettingsToggle("슬라이드가 바뀌면 자동 캡처", systemImage: "sparkles", isOn: $smartCapture)
+                    .onChange(of: smartCapture) { _, on in
+                        if on, autoDetectWindow, !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+                        recorder.windowCapture.smartChanged()
+                    }
                 SettingsToggle("녹음 중 작은 창 표시", systemImage: "pip",
                                detail: "화면 전체를 공유하면 상대에게도 보입니다.",
                                isOn: $recorder.showsFloatingPanel)

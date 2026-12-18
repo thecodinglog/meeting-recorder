@@ -22,6 +22,9 @@ struct LiveCaptureView: View {
             if let target = capture.target {
                 Label(target, systemImage: "macwindow").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
+            if capture.watching {
+                Label("슬라이드가 바뀌면 자동 캡처", systemImage: "sparkles").font(.caption).foregroundStyle(.secondary)
+            }
             Text(capture.message ?? (capture.shortcutAvailable ? "\(MeetingWindowCapture.shortcutLabel)로 선택한 창 캡처"
                                      : "선택한 창을 이미지로 저장합니다."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
