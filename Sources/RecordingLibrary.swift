@@ -91,6 +91,8 @@ final class RecordingLibrary: ObservableObject {
     private var player: AVPlayer?
     private var observer: Any?
     private var endObserver: NSObjectProtocol?
+    private var outputWatcher: PlaybackOutputWatcher?
+    private var outputChangeTask: Task<Void, Never>?
     private var cleanupTimer: Timer?
     private var selectionGeneration = UUID()
     /// 고르기만 하고 아직 오디오를 읽지 않은 선택.
@@ -136,6 +138,7 @@ final class RecordingLibrary: ObservableObject {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         cleanupTimer?.invalidate()
         waveformTask?.cancel()
+        outputChangeTask?.cancel()
     }
 
     func refresh(select folder: URL? = nil) async {
@@ -269,45 +272,81 @@ final class RecordingLibrary: ObservableObject {
             duration = length
             trimStart = 0
             trimEnd = length
-            let player = AVPlayer(url: item.audio)
-            player.currentItem?.audioTimePitchAlgorithm = .timeDomain
-            player.isMuted = playbackMuted
-            player.automaticallyWaitsToMinimizeStalling = false
-            self.player = player
+            makePlayer(for: item.audio)
             let resume = history.open(item, duration: length)
             if resume > 0 { seekPlayer(to: resume) }
-            observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) {
-                [weak self, weak player] time in
-                Task { @MainActor in
-                    guard let self, self.player === player, self.isPlaying, !self.isPreparingSample,
-                          !self.scrubbing, time.seconds.isFinite else { return }
-                    self.position = min(max(time.seconds, 0), self.duration)
-                    if let end = self.previewEnd, time.seconds >= end {
-                        self.pause()
-                        self.seekPlayer(to: end)
-                    } else if self.previewEnd == nil {
-                        self.history.update(self.position, duration: self.duration)
-                    }
-                }
-            }
-            endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
-                                                                 object: player.currentItem, queue: .main) { [weak self, weak player] _ in
-                Task { @MainActor in
-                    guard let self, let player, self.player === player, self.isPlaying,
-                          !self.isPreparingSample else { return }
-                    if self.previewEnd == nil {
-                        self.position = self.duration
-                        self.history.update(0, duration: self.duration)
-                    }
-                    self.pause()
-                }
-            }
+            outputWatcher = PlaybackOutputWatcher { [weak self] in self?.outputDeviceChanged() }
             if waveformRequested { startWaveform(item, duration: length, generation: generation) }
         } catch {
             guard generation == selectionGeneration else { return }
             message = "재생할 수 없습니다: \(error.localizedDescription)"
         }
         if generation == selectionGeneration { isLoading = false }
+    }
+
+    /// 재생기와 관찰자를 만든다. 출력 장치가 바뀌었을 때 다시 만들 때도 쓴다.
+    private func makePlayer(for audio: URL) {
+        let player = AVPlayer(url: audio)
+        player.currentItem?.audioTimePitchAlgorithm = .timeDomain
+        player.isMuted = playbackMuted
+        player.automaticallyWaitsToMinimizeStalling = false
+        self.player = player
+        observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) {
+            [weak self, weak player] time in
+            Task { @MainActor in
+                guard let self, self.player === player, self.isPlaying, !self.isPreparingSample,
+                      !self.scrubbing, time.seconds.isFinite else { return }
+                self.position = min(max(time.seconds, 0), self.duration)
+                if let end = self.previewEnd, time.seconds >= end {
+                    self.pause()
+                    self.seekPlayer(to: end)
+                } else if self.previewEnd == nil {
+                    self.history.update(self.position, duration: self.duration)
+                }
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
+                                                             object: player.currentItem, queue: .main) { [weak self, weak player] _ in
+            Task { @MainActor in
+                guard let self, let player, self.player === player, self.isPlaying,
+                      !self.isPreparingSample else { return }
+                if self.previewEnd == nil {
+                    self.position = self.duration
+                    self.history.update(0, duration: self.duration)
+                }
+                self.pause()
+            }
+        }
+    }
+
+    /// 블루투스 연결처럼 변경 알림이 연달아 오므로 장치가 자리 잡은 뒤 한 번만 다시 연결한다.
+    private func outputDeviceChanged() {
+        outputChangeTask?.cancel()
+        outputChangeTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            self?.reconnectOutput()
+        }
+    }
+
+    /// 재생 중 기본 출력 장치가 바뀌면 AVPlayer가 새 장치로 옮겨가지 못해 소리가 끊길 수 있다.
+    /// 같은 위치·속도·재생 상태로 재생기를 다시 만들어 새 기본 장치로 내보낸다.
+    private func reconnectOutput() {
+        outputChangeTask = nil
+        guard !isBusy, let old = player, let url = (old.currentItem?.asset as? AVURLAsset)?.url else { return }
+        if isPreparingSample { pause() }
+        let wasPlaying = isPlaying
+        let current = old.currentTime().seconds
+        let resumeAt = !scrubbing && current.isFinite ? current : position
+        if let observer { old.removeTimeObserver(observer) }
+        observer = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+        old.pause()
+        old.replaceCurrentItem(with: nil)
+        makePlayer(for: url)
+        seekPlayer(to: resumeAt)
+        if wasPlaying { player?.playImmediately(atRate: previewEnd == nil ? playbackRate : 1) }
+        audioLog.info("출력 장치가 바뀌어 재생기를 새 장치에 다시 연결했습니다.")
     }
 
     func requestWaveform() {
@@ -740,6 +779,9 @@ final class RecordingLibrary: ObservableObject {
         observer = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
+        outputWatcher = nil
+        outputChangeTask?.cancel()
+        outputChangeTask = nil
         player?.replaceCurrentItem(with: nil)
         player = nil
         position = 0
@@ -758,6 +800,30 @@ final class RecordingLibrary: ObservableObject {
         let hours = Int(value) / 3_600, minutes = Int(value) / 60 % 60
         return hours > 0 ? String(format: "%d:%02d:%04.1f", hours, minutes, value.truncatingRemainder(dividingBy: 60))
             : String(format: "%02d:%04.1f", Int(value) / 60, value.truncatingRemainder(dividingBy: 60))
+    }
+}
+
+/// 기본 출력 장치 변경만 구독한다. 재생할 녹음을 내릴 때 등록을 해제한다.
+private final class PlaybackOutputWatcher {
+    private let system = AudioObjectID(kAudioObjectSystemObject)
+    private var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                                     mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+    private var listener: AudioObjectPropertyListenerBlock?
+
+    init(changed: @escaping @MainActor () -> Void) {
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in
+            Task { @MainActor in changed() }
+        }
+        if AudioObjectAddPropertyListenerBlock(system, &address, .main, listener) == noErr {
+            self.listener = listener
+        } else {
+            audioLog.error("출력 장치 변경 감시를 시작하지 못했습니다.")
+        }
+    }
+
+    deinit {
+        if let listener { AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener) }
     }
 }
 
