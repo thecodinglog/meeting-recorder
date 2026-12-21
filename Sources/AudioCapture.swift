@@ -12,6 +12,8 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
     private var microphoneOutput: AVCaptureAudioDataOutput?
     private var runtimeObserver: NSObjectProtocol?
     private var inputListener: AudioObjectPropertyListenerBlock?
+    // 블루투스 마이크로 바뀌면 출력도 통화 모드로 바뀐다. 진단을 위해 기록만 한다.
+    private var outputListener: AudioObjectPropertyListenerBlock?
     private var running = false
 
     init(sink: AudioSink) { self.sink = sink }
@@ -26,6 +28,7 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
                     let tap = SystemAudioTap(queue: self.sink.queue, sink: self.sink)
                     self.tap = tap
                     try tap.start()
+                    self.observeOutput()
                     self.running = true
                     continuation.resume()
                 } catch {
@@ -71,16 +74,21 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
             forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
         ) { [weak self] notification in
             let error = notification.userInfo?[AVCaptureSessionErrorKey] as? Error
+            audioLog.error("마이크 세션 오류: \(error?.localizedDescription ?? "알 수 없음", privacy: .public)")
             self?.sink.onStop?(error ?? CaptureFailure.message("마이크 녹음이 중단되었습니다."))
         }
         session.startRunning()
         guard session.isRunning else { throw CaptureFailure.message("마이크 녹음을 시작하지 못했습니다.") }
+        audioLog.notice("녹음 마이크 시작: \(device.localizedName, privacy: .public)")
 
         // 통화 전후 기본 입력이 AirPods/내장 마이크 사이에서 바뀌면 따라간다.
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self, self.running else { return }
             do { try self.updateMicrophoneInput() }
-            catch { self.sink.onStop?(error) }
+            catch {
+                audioLog.error("녹음 마이크 변경 실패: \(error.localizedDescription, privacy: .public)")
+                self.sink.onStop?(error)
+            }
         }
         var address = audioAddress(kAudioHardwarePropertyDefaultInputDevice)
         try checkAudio(AudioObjectAddPropertyListenerBlock(
@@ -89,8 +97,18 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
     }
 
     private func updateMicrophoneInput() throws {
-        guard let session = microphone, let device = AVCaptureDevice.default(for: .audio),
-              (session.inputs.first as? AVCaptureDeviceInput)?.device.uniqueID != device.uniqueID else { return }
+        let candidate = AVCaptureDevice.default(for: .audio)
+        let current = (microphone?.inputs.first as? AVCaptureDeviceInput)?.device
+        // HAL과 AVFoundation의 기본 장치가 어긋나면 교체를 건너뛸 수 있어 셋을 함께 남긴다.
+        audioLog.notice("""
+            기본 입력 변경 감지: 시스템 \(defaultAudioDeviceName(input: true), privacy: .public), \
+            AVCapture \(candidate?.localizedName ?? "없음", privacy: .public), \
+            녹음 중 \(current?.localizedName ?? "없음", privacy: .public)
+            """)
+        guard let session = microphone, let device = candidate, current?.uniqueID != device.uniqueID else {
+            audioLog.notice("녹음 마이크 유지: 같은 장치로 보여 교체하지 않음")
+            return
+        }
         let input = try AVCaptureDeviceInput(device: device)
         session.beginConfiguration()
         defer { session.commitConfiguration() }
@@ -101,7 +119,19 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
             throw CaptureFailure.message("변경된 마이크 입력을 열지 못했습니다.")
         }
         session.addInput(input)
-        audioLog.info("녹음 마이크 변경: \(device.localizedName, privacy: .public)")
+        audioLog.notice("녹음 마이크 변경: \(device.localizedName, privacy: .public)")
+    }
+
+    private func observeOutput() {
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.running else { return }
+            audioLog.notice("기본 출력 변경 감지: \(defaultAudioDeviceName(input: false), privacy: .public)")
+        }
+        var address = audioAddress(kAudioHardwarePropertyDefaultOutputDevice)
+        // 기록용이라 등록에 실패해도 녹음은 계속한다.
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, control, listener) == noErr {
+            outputListener = listener
+        }
     }
 
     private func stopCapture() {
@@ -111,6 +141,11 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, control, inputListener)
         }
         inputListener = nil
+        if let outputListener {
+            var address = audioAddress(kAudioHardwarePropertyDefaultOutputDevice)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, control, outputListener)
+        }
+        outputListener = nil
         if let runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) }
         runtimeObserver = nil
         microphone?.stopRunning()
@@ -199,7 +234,10 @@ private final class SystemAudioTap {
             } catch { sink.onStop?(error) }
         }, "시스템 오디오 입력 연결")
         try checkAudio(AudioDeviceStart(deviceID, ioProc), "시스템 오디오 녹음 시작")
-        audioLog.info("Core Audio 시스템 녹음 시작: \(asbd.mSampleRate, privacy: .public)Hz")
+        audioLog.notice("""
+            Core Audio 시스템 녹음 시작: \(asbd.mSampleRate, privacy: .public)Hz, \
+            기본 출력 \(defaultAudioDeviceName(input: false), privacy: .public)
+            """)
     }
 
     func stop() {
@@ -243,4 +281,19 @@ func checkAudio(_ status: OSStatus, _ operation: String) throws {
 private func audioAddress(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
     AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                               mElement: kAudioObjectPropertyElementMain)
+}
+
+/// 진단 로그용 현재 기본 입력·출력 장치 이름. 읽지 못하면 이유를 대신 돌려준다.
+private func defaultAudioDeviceName(input: Bool) -> String {
+    var address = audioAddress(input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice)
+    var device = AudioObjectID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
+          device != kAudioObjectUnknown else { return "없음" }
+    var nameAddress = audioAddress(kAudioObjectPropertyName)
+    var name: Unmanaged<CFString>?
+    size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    guard AudioObjectGetPropertyData(device, &nameAddress, 0, nil, &size, &name) == noErr,
+          let name else { return "이름 없음(\(device))" }
+    return name.takeRetainedValue() as String
 }

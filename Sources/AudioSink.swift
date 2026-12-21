@@ -26,6 +26,7 @@ final class AudioSink: NSObject, @unchecked Sendable {
     private var inputFailure: Error?
     private var journal: RecordingJournal?
     private var verifiedTracks = Set<URL>()
+    private var health = AudioHealth()
 
     // 마지막으로 읽어 간 뒤의 최대 소리 크기(0~1)
     private let levelLock = NSLock()
@@ -113,7 +114,13 @@ final class AudioSink: NSObject, @unchecked Sendable {
             try journal?.append(sample, microphone: isMicrophone)
             let writer = isMicrophone ? microphone : system
             writer.append(sample)
-            let level = Self.level(of: sample)
+            let peak = Self.peak(of: sample)
+            let level = min(max((20 * log10(max(peak, 0.000_01)) + 50) / 50, 0), 1)
+            let rate = sample.formatDescription?.audioStreamBasicDescription?.mSampleRate ?? 48_000
+            for message in health.observe(microphone: isMicrophone, start: sample.presentationTimeStamp.seconds,
+                                          duration: Double(sample.numSamples) / rate, peak: peak, muted: silence) {
+                audioLog.notice("\(message, privacy: .public)")
+            }
             levelLock.withLock {
                 if isMicrophone { microphonePeak = max(microphonePeak, level) }
                 else { systemPeak = max(systemPeak, level) }
@@ -137,8 +144,8 @@ final class AudioSink: NSObject, @unchecked Sendable {
         }
     }
 
-    /// 버퍼의 최대 진폭을 -50dB~0dB 범위의 0~1 값으로 바꾼다.
-    private static func level(of sampleBuffer: CMSampleBuffer) -> Float {
+    /// 버퍼의 최대 진폭(0~1). 화면 음량은 이 값을 -50dB~0dB 범위의 0~1 값으로 바꿔 쓴다.
+    private static func peak(of sampleBuffer: CMSampleBuffer) -> Float {
         guard let asbd = sampleBuffer.formatDescription?.audioStreamBasicDescription else { return 0 }
         let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
         var peak: Float = 0
@@ -158,8 +165,7 @@ final class AudioSink: NSObject, @unchecked Sendable {
                 }
             }
         }
-        let db = 20 * log10(max(peak, 0.000_01))
-        return min(max((db + 50) / 50, 0), 1)
+        return peak
     }
 
     /// 캡처가 멈춘 뒤 호출한다. 내용이 있는 트랙과 실패한 트랙의 오류를 돌려준다.
@@ -201,6 +207,95 @@ final class AudioSink: NSObject, @unchecked Sendable {
 }
 
 let audioLog = Logger(subsystem: "local.cothe.MeetingRecorder", category: "audio")
+
+/// 장치 전환 뒤 입력이 끊기거나 무음만 들어오는 일을 녹음 후에도 확인할 수 있게 한다.
+/// 저장되는 소리를 기준으로 판단하고, 상태가 바뀔 때와 1분마다만 문장을 돌려줘 로그 양을 줄인다.
+struct AudioHealth {
+    static let silenceThreshold: Float = 0.001  // -60dB
+    static let silenceReport = 5.0
+    static let gapReport = 0.5
+    static let summaryInterval = 60.0
+
+    struct Track {
+        var lastEnd: Double?
+        var silentSince: Double?
+        var reported = false
+        var seconds = 0.0
+        var silentSeconds = 0.0
+        var peak: Float = 0
+        var muted = false
+    }
+
+    private var origin: Double?
+    private var lastSummary: Double?
+    private(set) var microphone = Track()
+    private(set) var system = Track()
+
+    /// start는 일시정지 구간을 뺀 캡처 시각(초)이다. 음소거로 쓴 무음은 무음으로 보고하지 않는다.
+    mutating func observe(microphone isMicrophone: Bool, start: Double, duration: Double,
+                          peak: Float, muted: Bool) -> [String] {
+        guard start.isFinite, duration.isFinite else { return [] }
+        let origin = self.origin ?? start
+        self.origin = origin
+        let name = isMicrophone ? "마이크" : "시스템"
+        var messages: [String] = []
+        var track = isMicrophone ? microphone : system
+
+        if let lastEnd = track.lastEnd, abs(start - lastEnd) > Self.gapReport {
+            let kind = start > lastEnd ? "공백" : "시각 역행"
+            messages.append("\(name) 입력 \(kind) \(Self.seconds(abs(start - lastEnd)))초 (녹음 \(Self.clock(start - origin)))")
+        }
+        track.lastEnd = start + duration
+        track.seconds += duration
+        track.peak = max(track.peak, peak)
+        track.muted = track.muted || muted
+
+        if muted || peak >= Self.silenceThreshold {
+            if track.reported, let since = track.silentSince {
+                let reason = muted ? "음소거로 확인 중단" : "소리 재개"
+                messages.append("\(name) \(reason): 무음 \(Self.seconds(start - since))초 (녹음 \(Self.clock(start - origin)))")
+            }
+            track.silentSince = nil
+            track.reported = false
+        } else {
+            track.silentSeconds += duration
+            let since = track.silentSince ?? start
+            track.silentSince = since
+            if !track.reported, start + duration - since >= Self.silenceReport {
+                track.reported = true
+                messages.append("\(name) \(Int(Self.silenceReport))초 이상 무음 (녹음 \(Self.clock(since - origin))부터)")
+            }
+        }
+        if isMicrophone { microphone = track } else { system = track }
+
+        if start - (lastSummary ?? origin) >= Self.summaryInterval {
+            messages.append("1분 요약 (녹음 \(Self.clock(start - origin))): "
+                + "\(Self.describe("마이크", microphone)) | \(Self.describe("시스템", system))")
+            lastSummary = start
+            for keyPath in [\AudioHealth.microphone, \AudioHealth.system] {
+                self[keyPath: keyPath].seconds = 0
+                self[keyPath: keyPath].silentSeconds = 0
+                self[keyPath: keyPath].peak = 0
+                self[keyPath: keyPath].muted = false
+            }
+        }
+        return messages
+    }
+
+    private static func describe(_ name: String, _ track: Track) -> String {
+        guard track.lastEnd != nil else { return "\(name) 없음" }
+        let db = track.peak > 0 ? String(format: "%.1fdB", 20 * log10(track.peak)) : "-∞dB"
+        let silent = track.seconds > 0 ? Int((track.silentSeconds / track.seconds * 100).rounded()) : 0
+        return "\(name) 입력 \(seconds(track.seconds))초, 최대 \(db), 무음 \(silent)%" + (track.muted ? ", 음소거 포함" : "")
+    }
+
+    private static func seconds(_ value: Double) -> String { String(format: "%.1f", value) }
+
+    private static func clock(_ value: Double) -> String {
+        let total = max(0, Int(value))
+        return String(format: "%02d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
+    }
+}
 
 struct Track {
     let url: URL

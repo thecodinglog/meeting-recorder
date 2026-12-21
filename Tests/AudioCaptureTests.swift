@@ -450,3 +450,48 @@ extension AudioCaptureTests {
         }
     }
 }
+
+struct AudioHealthTests {
+    /// 0.1초 버퍼를 연속으로 넣고 나온 진단 문장을 모은다.
+    private func feed(_ health: inout AudioHealth, microphone: Bool = true, from: Double, until: Double,
+                      peak: Float, muted: Bool = false) -> [String] {
+        var messages: [String] = []
+        var time = from
+        while time < until - 0.000_1 {
+            messages += health.observe(microphone: microphone, start: time, duration: 0.1, peak: peak, muted: muted)
+            time += 0.1
+        }
+        return messages
+    }
+
+    @Test func reportsSilenceAfterDeviceSwitchAndItsEnd() {
+        var health = AudioHealth()
+        #expect(feed(&health, from: 0, until: 10, peak: 0.3).isEmpty)
+        let silent = feed(&health, from: 10, until: 20, peak: 0)
+        #expect(silent == ["마이크 5초 이상 무음 (녹음 00:00:10부터)"])
+        let resumed = feed(&health, from: 20, until: 21, peak: 0.3)
+        #expect(resumed == ["마이크 소리 재개: 무음 10.0초 (녹음 00:00:20)"])
+    }
+
+    @Test func shortPausesAndMuteAreNotSilence() {
+        var health = AudioHealth()
+        #expect(feed(&health, from: 0, until: 4, peak: 0).isEmpty)
+        #expect(feed(&health, from: 4, until: 5, peak: 0.3).isEmpty)
+        #expect(feed(&health, from: 5, until: 20, peak: 0, muted: true).isEmpty)
+    }
+
+    @Test func reportsInputGapsAndBackwardTime() {
+        var health = AudioHealth()
+        _ = feed(&health, from: 0, until: 1, peak: 0.3)
+        #expect(feed(&health, from: 3, until: 3.1, peak: 0.3) == ["마이크 입력 공백 2.0초 (녹음 00:00:03)"])
+        #expect(feed(&health, from: 1, until: 1.1, peak: 0.3) == ["마이크 입력 시각 역행 2.1초 (녹음 00:00:01)"])
+    }
+
+    @Test func minuteSummaryShowsMissingMicrophone() {
+        var health = AudioHealth()
+        let messages = feed(&health, microphone: false, from: 0, until: 60.1, peak: 0.5)
+        #expect(messages.count == 1)
+        #expect(messages.first?.hasPrefix("1분 요약 (녹음 00:01:00): 마이크 없음 | 시스템 입력 60.") == true)
+        #expect(messages.first?.hasSuffix("최대 -6.0dB, 무음 0%") == true)
+    }
+}
